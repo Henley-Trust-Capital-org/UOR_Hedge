@@ -45,12 +45,14 @@ a {
   gap: 24px;
   flex-wrap: wrap;
   padding: 12px 24px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+  background: #0b2e52;
+  color: #f1f5f9;
+  border-bottom: 1px solid #07203a;
 }
 
 .brand {
   font-weight: 700;
+  color: #ffffff;
 }
 
 nav {
@@ -60,27 +62,43 @@ nav {
 }
 
 nav a {
-  color: var(--muted);
+  color: #cbd5e1;
   text-decoration: none;
 }
 
+nav a:hover {
+  color: #ffffff;
+}
+
 nav a.active {
-  color: var(--accent);
+  color: #ffffff;
   font-weight: 600;
 }
 
 .backend-status {
   margin-left: auto;
   font-size: 0.85rem;
-  color: var(--muted);
+  color: #cbd5e1;
 }
 
 .backend-status.online {
-  color: var(--positive);
+  color: #6ee7b7;
 }
 
 .backend-status.offline {
-  color: var(--negative);
+  color: #fca5a5;
+}
+
+.app-header .muted {
+  color: #cbd5e1;
+}
+
+.app-header .link-button {
+  color: #93c5fd;
+}
+
+.app-header .link-button:hover {
+  color: #ffffff;
 }
 
 main {
