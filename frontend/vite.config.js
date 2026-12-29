@@ -3,6 +3,10 @@ import { defineConfig } from 'vite'
 
 // https://vite.dev/config/
 export default defineConfig({
+  // Read VITE_* keys from the repo root .env locally; Cloudflare Pages injects VITE_* at build time.
+  // Keep envPrefix strictly 'VITE_' so backend secrets (ALPACA_*, JWT_SECRET_KEY, DATABASE_URL) are never exposed.
+  envDir: '..',
+  envPrefix: 'VITE_',
   plugins: [react()],
   server: {
     proxy: {
