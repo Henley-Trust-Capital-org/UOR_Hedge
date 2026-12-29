@@ -81,6 +81,13 @@ export default function App() {
           <Route path="*" element={<PlaceholderPage title="Page not found" />} />
         </Routes>
       </main>
+
+      <footer className="app-footer muted">
+        <span>Henley Trust Capital · Student-Led Educational Research Platform · Simulated Trading</span>
+        <a href="https://logo.dev" target="_blank" rel="noopener noreferrer">
+          Logos provided by Logo.dev
+        </a>
+      </footer>
     </div>
   )
 }

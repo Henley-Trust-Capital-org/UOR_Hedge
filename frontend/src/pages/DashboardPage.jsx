@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Change from '../components/Change.jsx'
 import StatTile from '../components/StatTile.jsx'
+import TickerLogo from '../components/TickerLogo.jsx'
 import { formatMoney, formatPercent, formatShares } from '../format.js'
 import { usePortfolio } from '../hooks/usePortfolio.js'
 import { usePortfolioHistory } from '../hooks/usePortfolioHistory.js'
@@ -148,13 +149,18 @@ export default function DashboardPage() {
                   return (
                     <tr key={holding.symbol}>
                       <th scope="row">
-                        <Link to={`/trade?symbol=${holding.symbol}`}>{holding.symbol}</Link>
-                        {holding.name && (
-                          // title: hovering shows the full name when it's cut short
-                          <span className="company-name" title={holding.name}>
-                            {holding.name}
-                          </span>
-                        )}
+                        <div className="holding-identity">
+                          <TickerLogo symbol={holding.symbol} isUsListed size={28} />
+                          <div className="holding-identity-text">
+                            <Link to={`/trade?symbol=${holding.symbol}`}>{holding.symbol}</Link>
+                            {holding.name && (
+                              // title: hovering shows the full name when it's cut short
+                              <span className="company-name" title={holding.name}>
+                                {holding.name}
+                              </span>
+                            )}
+                          </div>
+                        </div>
                       </th>
                       <td>{formatShares(holding.quantity)}</td>
                       <td>{formatMoney(holding.average_buy_price)}</td>

@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import { formatMoney } from '../format.js'
+import TickerLogo from './TickerLogo.jsx'
 
 // Live prices for the selected stock: what you'd pay (ask) and what you'd get (bid)
 export default function QuotePanel({ symbol, quote, error, loading, updatedAt, onRefresh }) {
@@ -27,9 +28,12 @@ export default function QuotePanel({ symbol, quote, error, loading, updatedAt, o
   return (
     <section className={loading ? 'card quote stale' : 'card quote'}>
       <div className="quote-header">
-        <div>
-          <h2>{quote.symbol}</h2>
-          {quote.name && <p className="company-name">{quote.name}</p>}
+        <div className="quote-identity">
+          <TickerLogo symbol={quote.symbol} isUsListed size={36} />
+          <div>
+            <h2>{quote.symbol}</h2>
+            {quote.name && <p className="company-name">{quote.name}</p>}
+          </div>
         </div>
         <div className="refresh">
           {updatedAt && <span className="muted">Updated {updatedAt.toLocaleTimeString()}</span>}

@@ -173,6 +173,7 @@ class NewsArticleResponse(BaseModel):
     url: str
     image_url: str | None = None
     symbols: list[str]
+    us_listed_symbols: list[str] = Field(default_factory=list)
     created_at: str
 
 
