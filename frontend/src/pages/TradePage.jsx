@@ -1,26 +1,38 @@
+import { lazy, Suspense, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import OrderTicket from '../components/OrderTicket.jsx'
 import QuotePanel from '../components/QuotePanel.jsx'
 import StockSearch from '../components/StockSearch.jsx'
 import { formatMoney, formatShares } from '../format.js'
+import { useBars } from '../hooks/useBars.js'
 import { usePortfolio } from '../hooks/usePortfolio.js'
 import { useQuote } from '../hooks/useQuote.js'
+
+const PriceVolumeChart = lazy(() => import('../components/PriceVolumeChart.jsx'))
 
 export default function TradePage() {
   // The selected stock lives in the URL (/trade?symbol=AAPL), so links and page refreshes keep it
   const [searchParams, setSearchParams] = useSearchParams()
   const symbol = searchParams.get('symbol')?.toUpperCase() ?? null
+  const [range, setRange] = useState('1D')
 
   const quoteState = useQuote(symbol)
+  const barsState = useBars(symbol, range)
   const { portfolio, refresh: refreshPortfolio } = usePortfolio()
 
   const cash = portfolio?.cash_balance ?? 0
   const holding = portfolio?.holdings.find((h) => h.symbol === symbol)
   const sharesOwned = holding?.quantity ?? 0
 
+  function handleRefreshQuote() {
+    quoteState.reload()
+    barsState.reload()
+  }
+
   function handleTraded() {
     refreshPortfolio()
     quoteState.reload()
+    barsState.reload()
   }
 
   return (
@@ -36,7 +48,16 @@ export default function TradePage() {
             </section>
           ) : (
             <>
-              <QuotePanel symbol={symbol} {...quoteState} onRefresh={quoteState.reload} />
+              <QuotePanel symbol={symbol} {...quoteState} onRefresh={handleRefreshQuote} />
+
+              <Suspense fallback={<section className="card"><p className="muted">Loading chart…</p></section>}>
+                <PriceVolumeChart
+                  symbol={symbol}
+                  range={range}
+                  onRangeChange={setRange}
+                  {...barsState}
+                />
+              </Suspense>
 
               <section className="card position">
                 <div>

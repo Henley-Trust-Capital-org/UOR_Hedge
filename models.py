@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     Date,
     DateTime,
@@ -96,3 +97,13 @@ class PendingDividend(Base):
     ex_date = Column(Date, nullable=False)
     payable_date = Column(Date, nullable=False)
     paid_at = Column(DateTime, nullable=True)              # set when the cash is paid
+
+
+class DailyBar(Base):
+    """Split-adjusted daily closing price and volume per symbol, appended once per trading day."""
+    __tablename__ = "daily_bars"
+
+    symbol = Column(String(16), primary_key=True, nullable=False, index=True)
+    bar_date = Column(Date, primary_key=True, nullable=False, index=True)
+    close = Column(Numeric(14, 4), nullable=False)
+    volume = Column(BigInteger, nullable=False)

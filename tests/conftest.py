@@ -44,5 +44,6 @@ def block_real_alpaca(monkeypatch):
         market_data.corporate_actions_client, "get_corporate_actions", refuse("get_corporate_actions")
     )
 
-    # The stock list is cached in memory between requests; start every test without it
+    # Caches live in memory between requests; start every test without them
     market_data.clear_stock_list_cache()
+    market_data.clear_bars_caches()
