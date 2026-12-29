@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { useStockSearch } from '../hooks/useStockSearch.js'
+import TickerLogo from './TickerLogo.jsx'
 
 // Search box + results list. Calls onSelect(symbol) when a stock is picked.
 export default function StockSearch({ selectedSymbol, onSelect }) {
@@ -36,6 +37,7 @@ export default function StockSearch({ selectedSymbol, onSelect }) {
                 aria-pressed={stock.symbol === selectedSymbol}
                 onClick={() => onSelect(stock.symbol)}
               >
+                <TickerLogo symbol={stock.symbol} isUsListed size={24} />
                 <span className="result-symbol">{stock.symbol}</span>
                 <span className="result-name">{stock.name}</span>
                 <span className="result-exchange muted">{stock.exchange}</span>

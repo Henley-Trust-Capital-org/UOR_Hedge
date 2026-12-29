@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useMarketNews } from '../hooks/useMarketNews.js'
+import { getLogoUrl, redactLogoUrl } from '../utils/logos.js'
 
 const MAX_VISIBLE_TICKERS = 6
 const MAX_TRENDING_TICKERS = 6
@@ -135,12 +136,20 @@ function TickerFilterForm({ activeSymbol, onApply, onClear }) {
 }
 
 function NewsArticleCard({ article, activeSymbol, onFilterSymbol }) {
-  const [imageFailed, setImageFailed] = useState(false)
-  const hasRealImage = Boolean(article.image_url) && !imageFailed
+  const [failedPhotoUrl, setFailedPhotoUrl] = useState(null)
+  const [failedLogoUrl, setFailedLogoUrl] = useState(null)
   const visibleSymbols = article.symbols.slice(0, MAX_VISIBLE_TICKERS)
   const primarySymbol = (activeSymbol && article.symbols.includes(activeSymbol))
     ? activeSymbol
     : (article.symbols[0] ?? '')
+
+  const isPrimaryUsListed = Boolean(primarySymbol && article.us_listed_symbols?.includes(primarySymbol))
+  const logoUrl = primarySymbol
+    ? getLogoUrl({ symbol: primarySymbol, isUsListed: isPrimaryUsListed, size: 128 })
+    : null
+
+  const hasArticlePhoto = Boolean(article.image_url) && failedPhotoUrl !== article.image_url
+  const hasCompanyLogo = !hasArticlePhoto && Boolean(logoUrl) && failedLogoUrl !== logoUrl
 
   return (
     <article className="card news-card">
@@ -191,16 +200,32 @@ function NewsArticleCard({ article, activeSymbol, onFilterSymbol }) {
         )}
       </div>
 
-      <div className={hasRealImage ? 'news-media' : 'news-media is-fallback'}>
-        {hasRealImage ? (
+      <div className={hasArticlePhoto ? 'news-media' : 'news-media is-fallback'}>
+        {hasArticlePhoto ? (
           <img
             className="news-thumb-img"
             src={article.image_url}
             alt=""
             loading="lazy"
             referrerPolicy="no-referrer"
-            onError={() => setImageFailed(true)}
+            onError={() => setFailedPhotoUrl(article.image_url)}
           />
+        ) : hasCompanyLogo ? (
+          <div className="news-logo-tile" aria-hidden="true">
+            <img
+              className="news-logo-tile-img"
+              src={logoUrl}
+              alt=""
+              loading="lazy"
+              onError={() => {
+                if (import.meta.env.DEV) {
+                  console.warn(`[NewsPage] Failed to load Logo.dev image for ${primarySymbol}: ${redactLogoUrl(logoUrl)}`)
+                }
+                setFailedLogoUrl(logoUrl)
+              }}
+            />
+            <span className="news-logo-tile-caption">{primarySymbol}</span>
+          </div>
         ) : (
           <EditorialFallbackTile symbol={primarySymbol} source={article.source} />
         )}

@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
 from alpaca.common.exceptions import APIError
-from helpers import buy, client, register_and_login, use_market_prices
+from helpers import buy, client, register_and_login, use_market_prices, use_stock_list
 
 import market_data
 import models
@@ -45,6 +46,28 @@ def _fake_article(
 def _news_set(*articles):
     # Matches alpaca-py NewsSet structure: news_set.data["news"]
     return SimpleNamespace(data={"news": list(articles)}, next_page_token=None)
+
+
+@pytest.fixture(autouse=True)
+def default_us_asset_list(monkeypatch):
+    """Default active US-listed Alpaca tickers for news tests (non-US tickers like TYRES/FSECURE/BNP/MFI omitted)."""
+    use_stock_list(
+        monkeypatch,
+        [
+            ("AAPL", "Apple Inc."),
+            ("BAC", "Bank of America Corporation"),
+            ("C", "Citigroup Inc."),
+            ("GOOG", "Alphabet Inc."),
+            ("LLY", "Eli Lilly and Company"),
+            ("LMT", "Lockheed Martin Corporation"),
+            ("MRK", "Merck & Co., Inc."),
+            ("MSFT", "Microsoft Corporation"),
+            ("NVDA", "NVIDIA Corporation"),
+            ("RIVN", "Rivian Automotive, Inc."),
+            ("SBUX", "Starbucks Corporation"),
+            ("SPCX", "The SPAC and New Issue ETF"),
+        ],
+    )
 
 
 def test_news_requires_login_and_validates_params():
@@ -231,3 +254,50 @@ def test_news_inflight_coalescing_runs_single_alpaca_call(monkeypatch):
 
     assert call_count == 1
     assert all(len(r["articles"]) == 1 for r in results)
+
+
+def test_us_listed_symbols_includes_alpaca_us_tickers_and_excludes_non_us_tickers(monkeypatch):
+    headers = register_and_login("news_us_filter")
+    monkeypatch.setattr(
+        market_data.news_client,
+        "get_news",
+        lambda req: _news_set(
+            _fake_article(
+                article_id=101,
+                symbols=["SBUX", "NVDA", "SPCX", "GOOG", "LMT", "LLY", "MRK", "RIVN", "C"],
+            ),
+            _fake_article(
+                article_id=102,
+                symbols=["TYRES", "FSECURE", "BNP", "MFI", "NVDA"],
+            ),
+        ),
+    )
+
+    resp = client.get("/market/news", headers=headers)
+    assert resp.status_code == 200
+    articles = resp.json()["articles"]
+    assert articles[0]["us_listed_symbols"] == ["SBUX", "NVDA", "SPCX", "GOOG", "LMT", "LLY", "MRK", "RIVN", "C"]
+    # Non-US fiscal.ai tickers (TYRES, FSECURE, BNP, MFI) are excluded; NVDA stays included
+    assert articles[1]["symbols"] == ["TYRES", "FSECURE", "BNP", "MFI", "NVDA"]
+    assert articles[1]["us_listed_symbols"] == ["NVDA"]
+
+
+def test_us_listed_symbols_degrades_gracefully_when_asset_list_fails_on_cold_start(monkeypatch):
+    headers = register_and_login("news_cold_assets")
+    market_data.clear_stock_list_cache()
+    monkeypatch.setattr(
+        market_data.trading_client,
+        "get_all_assets",
+        lambda filter=None: (_ for _ in ()).throw(APIError('{"message": "service unavailable"}')),
+    )
+    monkeypatch.setattr(
+        market_data.news_client,
+        "get_news",
+        lambda req: _news_set(_fake_article(symbols=["NVDA", "TYRES"])),
+    )
+
+    resp = client.get("/market/news", headers=headers)
+    assert resp.status_code == 200
+    art = resp.json()["articles"][0]
+    assert art["symbols"] == ["NVDA", "TYRES"]
+    assert art["us_listed_symbols"] == []

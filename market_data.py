@@ -1,5 +1,6 @@
 """Everything that talks to Alpaca lives here."""
 import html
+import logging
 import re
 import threading
 import time
@@ -42,6 +43,7 @@ if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
     )
 
 stock_data_client = StockHistoricalDataClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
+logger = logging.getLogger(__name__)
 # Only used to list stocks. raw_data=True returns Alpaca's plain JSON (dicts) instead of alpaca-py models,
 # so a new exchange the library doesn't know yet (e.g. TXSE) can't make the whole list fail to load.
 trading_client = TradingClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, paper=True, raw_data=True)
@@ -162,6 +164,9 @@ def get_bid_and_ask(symbol: str) -> tuple[float | None, float | None]:
 
 STOCK_LIST_MAX_AGE_SECONDS = 24 * 60 * 60   # the list of listed companies barely changes within a day
 _stock_list_cache = {"stocks": [], "loaded_at": None}
+_us_symbols_lock = threading.Lock()
+_us_symbols_cache: TTLCache = TTLCache(maxsize=1, ttl=STOCK_LIST_MAX_AGE_SECONDS)
+_us_symbols_stale: frozenset[str] = frozenset()
 
 
 def get_tradable_stocks() -> list[dict]:
@@ -169,6 +174,7 @@ def get_tradable_stocks() -> list[dict]:
 
     Alpaca returns about 10,000 of them, so the list is downloaded once and kept in memory for a day.
     """
+    global _us_symbols_stale
     loaded_at = _stock_list_cache["loaded_at"]
     if loaded_at is not None and time.monotonic() - loaded_at < STOCK_LIST_MAX_AGE_SECONDS:
         return _stock_list_cache["stocks"]
@@ -183,21 +189,50 @@ def get_tradable_stocks() -> list[dict]:
             detail="Could not fetch the list of stocks from the market data provider. Try again shortly."
         ) from err
 
-    _stock_list_cache["stocks"] = [
+    stocks = [
         {"symbol": asset["symbol"], "name": asset.get("name") or "", "exchange": asset.get("exchange") or ""}
         for asset in assets
         if asset.get("tradable")
     ]
+    _stock_list_cache["stocks"] = stocks
     _stock_list_cache["loaded_at"] = time.monotonic()
-    _company_names.update({stock["symbol"]: stock["name"] for stock in _stock_list_cache["stocks"]})
-    return _stock_list_cache["stocks"]
+    _company_names.update({stock["symbol"]: stock["name"] for stock in stocks})
+
+    # Store only uppercase symbol strings in a compact frozenset for O(1) US-listing checks
+    symbol_set = frozenset(stock["symbol"].upper() for stock in stocks if stock.get("symbol"))
+    with _us_symbols_lock:
+        _us_symbols_cache["us"] = symbol_set
+        _us_symbols_stale = symbol_set
+    return stocks
+
+
+def get_us_listed_symbols() -> frozenset[str]:
+    """Cached frozenset of active US-listed Alpaca ticker symbols (24h TTL, graceful fallback on errors)."""
+    with _us_symbols_lock:
+        cached = _us_symbols_cache.get("us")
+    if cached is not None:
+        return cached
+
+    try:
+        get_tradable_stocks()
+    except (HTTPException, APIError, RequestException):
+        logger.warning("Could not refresh Alpaca US-listed symbol set; falling back to last known set")
+        with _us_symbols_lock:
+            return _us_symbols_stale
+
+    with _us_symbols_lock:
+        return _us_symbols_cache.get("us", _us_symbols_stale)
 
 
 def clear_stock_list_cache() -> None:
     """Forget the cached stock list (used by tests so each one starts fresh)."""
+    global _us_symbols_stale
     _stock_list_cache["stocks"] = []
     _stock_list_cache["loaded_at"] = None
     _company_names.clear()
+    with _us_symbols_lock:
+        _us_symbols_cache.clear()
+        _us_symbols_stale = frozenset()
     
 
 # ---------- Company names (for showing "Apple Inc." next to "AAPL") ----------
@@ -1042,7 +1077,7 @@ def _extract_raw_articles(news_set) -> list:
     return list(news_set)
 
 
-def _normalize_article(item) -> dict:
+def _normalize_article(item, us_listed_set: frozenset[str]) -> dict:
     raw_symbols = _field(item, "symbols") or []
     symbols = list(
         dict.fromkeys(
@@ -1060,6 +1095,7 @@ def _normalize_article(item) -> dict:
         "url": _safe_http_url(_field(item, "url")) or "",
         "image_url": _pick_thumbnail_url(_field(item, "images")),
         "symbols": symbols,
+        "us_listed_symbols": [sym for sym in symbols if sym in us_listed_set],
         "created_at": _format_iso_utc(_field(item, "created_at")),
     }
 
@@ -1167,7 +1203,8 @@ def get_market_news(
                 detail="Could not fetch market news from the data provider. Try again shortly.",
             ) from err
 
-        articles = [_normalize_article(item) for item in _extract_raw_articles(news_set)]
+        us_listed_set = get_us_listed_symbols()
+        articles = [_normalize_article(item, us_listed_set) for item in _extract_raw_articles(news_set)]
         entry = {"articles": articles, "fetched_at": _iso_utc_now()}
         with _news_cache_lock:
             news_cache[cache_key] = entry
