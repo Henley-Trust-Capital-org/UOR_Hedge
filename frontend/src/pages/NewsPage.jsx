@@ -224,7 +224,6 @@ function NewsArticleCard({ article, activeSymbol, onFilterSymbol }) {
                 setFailedLogoUrl(logoUrl)
               }}
             />
-            <span className="news-logo-tile-caption">{primarySymbol}</span>
           </div>
         ) : (
           <EditorialFallbackTile symbol={primarySymbol} source={article.source} />
