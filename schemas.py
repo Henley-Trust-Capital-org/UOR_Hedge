@@ -159,3 +159,27 @@ class MarketBarsResponse(BaseModel):
     is_stale: bool
     volume_note: str
     bars: list[BarPoint]
+
+
+NewsScope = Literal["all", "holdings", "symbol"]
+
+
+class NewsArticleResponse(BaseModel):
+    id: int | str
+    headline: str
+    summary: str
+    source: str
+    author: str
+    url: str
+    image_url: str | None = None
+    symbols: list[str]
+    created_at: str
+
+
+class MarketNewsResponse(BaseModel):
+    scope: NewsScope
+    applied_symbols: list[str]
+    cache_source: Literal["ram", "alpaca", "none"]
+    is_stale: bool
+    fetched_at: str
+    articles: list[NewsArticleResponse]

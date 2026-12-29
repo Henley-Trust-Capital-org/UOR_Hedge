@@ -43,7 +43,9 @@ def block_real_alpaca(monkeypatch):
     monkeypatch.setattr(
         market_data.corporate_actions_client, "get_corporate_actions", refuse("get_corporate_actions")
     )
+    monkeypatch.setattr(market_data.news_client, "get_news", refuse("get_news"))
 
     # Caches live in memory between requests; start every test without them
     market_data.clear_stock_list_cache()
     market_data.clear_bars_caches()
+    market_data.clear_news_caches()
