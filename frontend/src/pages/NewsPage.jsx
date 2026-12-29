@@ -2,7 +2,9 @@ import { useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useMarketNews } from '../hooks/useMarketNews.js'
 
-const MAX_VISIBLE_TICKERS = 8
+const MAX_VISIBLE_TICKERS = 6
+const MAX_TRENDING_TICKERS = 6
+const SKELETON_KEYS = ['s1', 's2', 's3', 's4']
 
 function formatArticleTime(isoString) {
   const date = new Date(isoString)
@@ -26,50 +28,127 @@ function formatArticleTime(isoString) {
   return timestamp
 }
 
+function computeTopMentionedTickers(articles) {
+  const counts = new Map()
+  for (const article of articles) {
+    for (const sym of article.symbols) {
+      counts.set(sym, (counts.get(sym) ?? 0) + 1)
+    }
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, MAX_TRENDING_TICKERS)
+    .map(([sym]) => sym)
+}
+
+function SearchIcon() {
+  return (
+    <svg className="news-search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="7" cy="7" r="4.8" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M10.7 10.7L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function EditorialFallbackTile({ symbol, source }) {
+  return (
+    <div className="news-editorial-tile" aria-hidden="true">
+      <span className="news-editorial-tag">{source || 'EQUITY WIRE'}</span>
+      <span className="news-editorial-symbol">{symbol || 'MARKET'}</span>
+      <svg className="news-editorial-motif" viewBox="0 0 60 32" fill="none">
+        <path
+          d="M2 26L15 19L26 22L41 10L58 5"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path d="M2 30H58" stroke="currentColor" strokeWidth="1" strokeDasharray="2 3" />
+      </svg>
+    </div>
+  )
+}
+
+function NewsSkeletonList() {
+  return (
+    <div className="news-list" aria-hidden="true">
+      {SKELETON_KEYS.map((key) => (
+        <div key={key} className="card news-card">
+          <div className="news-card-body">
+            <div className="news-skeleton-line news-skeleton-meta" />
+            <div className="news-skeleton-line news-skeleton-title" />
+            <div className="news-skeleton-line news-skeleton-body" />
+            <div className="news-skeleton-line news-skeleton-tags" />
+          </div>
+          <div className="news-skeleton-media" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function TickerFilterForm({ activeSymbol, onApply, onClear }) {
   const [draft, setDraft] = useState(activeSymbol)
 
   function handleSubmit(event) {
     event.preventDefault()
-    const cleaned = draft.trim().toUpperCase()
-    onApply(cleaned)
+    onApply(draft.trim().toUpperCase())
+  }
+
+  function handleClearInput() {
+    setDraft('')
+    if (activeSymbol) {
+      onClear()
+    }
   }
 
   return (
     <form className="news-ticker-form" onSubmit={handleSubmit}>
-      <input
-        type="search"
-        placeholder="Filter ticker (e.g. NVDA)"
-        aria-label="Filter news by ticker"
-        maxLength={10}
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-        autoComplete="off"
-      />
-      <button type="submit" className="secondary-button">
+      <div className="news-search-box">
+        <SearchIcon />
+        <input
+          type="text"
+          placeholder="Filter ticker (e.g. NVDA)"
+          aria-label="Filter news by ticker"
+          maxLength={10}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          autoComplete="off"
+        />
+        {(draft || activeSymbol) && (
+          <button
+            type="button"
+            className="news-clear-input"
+            aria-label="Clear ticker filter"
+            title="Clear ticker filter"
+            onClick={handleClearInput}
+          >
+            ×
+          </button>
+        )}
+      </div>
+      <button type="submit" className="news-filter-btn">
         Filter
       </button>
-      {activeSymbol && (
-        <button type="button" className="secondary-button" onClick={onClear}>
-          Clear
-        </button>
-      )}
     </form>
   )
 }
 
-function NewsArticleCard({ article, onFilterSymbol }) {
+function NewsArticleCard({ article, activeSymbol, onFilterSymbol }) {
   const [imageFailed, setImageFailed] = useState(false)
-  const showImage = Boolean(article.image_url) && !imageFailed
+  const hasRealImage = Boolean(article.image_url) && !imageFailed
   const visibleSymbols = article.symbols.slice(0, MAX_VISIBLE_TICKERS)
+  const primarySymbol = (activeSymbol && article.symbols.includes(activeSymbol))
+    ? activeSymbol
+    : (article.symbols[0] ?? '')
 
   return (
     <article className="card news-card">
       <div className="news-card-body">
-        <div className="news-meta muted">
+        <div className="news-meta">
           {article.source && <span className="news-source">{article.source.toUpperCase()}</span>}
           <span>{formatArticleTime(article.created_at)}</span>
-          {article.author && <span>by {article.author}</span>}
+          {article.author && <span>· {article.author}</span>}
         </div>
 
         <h2 className="news-headline">
@@ -82,43 +161,50 @@ function NewsArticleCard({ article, onFilterSymbol }) {
           )}
         </h2>
 
-        {article.summary && <p className="news-summary muted">{article.summary}</p>}
+        {article.summary && <p className="news-summary">{article.summary}</p>}
 
         {visibleSymbols.length > 0 && (
-          <div className="news-tickers" aria-label="Mentioned stocks">
-            {visibleSymbols.map((sym) => (
-              <span key={sym} className="news-ticker-group">
+          <div className="news-actions-row">
+            <div className="news-tickers" aria-label="Mentioned stocks">
+              {visibleSymbols.map((sym) => (
                 <button
+                  key={sym}
                   type="button"
-                  className="news-ticker-filter"
+                  className={sym === activeSymbol ? 'news-ticker-pill active' : 'news-ticker-pill'}
                   title={`Filter news by ${sym}`}
                   onClick={() => onFilterSymbol(sym)}
                 >
                   {sym}
                 </button>
-                <Link
-                  to={`/trade?symbol=${encodeURIComponent(sym)}`}
-                  className="news-ticker-trade"
-                  title={`Trade ${sym}`}
-                >
-                  Trade ↗
-                </Link>
-              </span>
-            ))}
+              ))}
+            </div>
+            {primarySymbol && (
+              <Link
+                to={`/trade?symbol=${encodeURIComponent(primarySymbol)}`}
+                className="news-trade-link"
+                title={`Open ${primarySymbol} on Trade Execution`}
+              >
+                Trade {primarySymbol} ↗
+              </Link>
+            )}
           </div>
         )}
       </div>
 
-      {showImage && (
-        <img
-          className="news-thumb"
-          src={article.image_url}
-          alt=""
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          onError={() => setImageFailed(true)}
-        />
-      )}
+      <div className={hasRealImage ? 'news-media' : 'news-media is-fallback'}>
+        {hasRealImage ? (
+          <img
+            className="news-thumb-img"
+            src={article.image_url}
+            alt=""
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setImageFailed(true)}
+          />
+        ) : (
+          <EditorialFallbackTile symbol={primarySymbol} source={article.source} />
+        )}
+      </div>
     </article>
   )
 }
@@ -152,6 +238,9 @@ export default function NewsPage() {
   const articles = news?.articles ?? []
   const appliedSymbols = news?.applied_symbols ?? []
   const noHoldings = rawScope === 'holdings' && !activeSymbol && news?.cache_source === 'none'
+  const quickSymbols = rawScope === 'holdings'
+    ? appliedSymbols
+    : computeTopMentionedTickers(articles)
 
   return (
     <div className={loading && news ? 'news-page refreshing' : 'news-page'} aria-busy={loading}>
@@ -174,7 +263,7 @@ export default function NewsPage() {
 
       <section className="card news-toolbar">
         <div className="news-toolbar-row">
-          <div className="side-toggle news-scope-toggle" role="group" aria-label="News scope">
+          <div className="news-segmented" role="group" aria-label="News scope">
             <button
               type="button"
               aria-pressed={!activeSymbol && rawScope === 'all'}
@@ -199,38 +288,53 @@ export default function NewsPage() {
           />
         </div>
 
-        {activeSymbol && (
-          <div className="news-active-filter">
-            <span>
-              Showing news for <strong>{activeSymbol}</strong>
-            </span>
-            <Link to={`/trade?symbol=${encodeURIComponent(activeSymbol)}`} className="secondary-button news-trade-cta">
-              Trade {activeSymbol} →
+        {activeSymbol ? (
+          <div className="news-subbar">
+            <div className="news-subbar-chips">
+              <span className="muted">Active filter:</span>
+              <span className="news-active-chip">
+                {activeSymbol}
+                <button
+                  type="button"
+                  aria-label={`Remove ${activeSymbol} filter`}
+                  onClick={() => selectScope(rawScope)}
+                >
+                  ×
+                </button>
+              </span>
+            </div>
+            <Link to={`/trade?symbol=${encodeURIComponent(activeSymbol)}`} className="news-trade-cta">
+              Trade {activeSymbol} ↗
             </Link>
           </div>
-        )}
-
-        {!activeSymbol && rawScope === 'holdings' && appliedSymbols.length > 0 && (
-          <div className="news-holdings-bar muted">
-            <span>Tracking holdings:</span>
-            {appliedSymbols.map((sym) => (
-              <button
-                key={sym}
-                type="button"
-                className="news-holding-chip"
-                onClick={() => applySymbolFilter(sym)}
-              >
-                {sym}
-              </button>
-            ))}
+        ) : quickSymbols.length > 0 ? (
+          <div className="news-subbar">
+            <div className="news-subbar-chips">
+              <span className="muted">
+                {rawScope === 'holdings' ? 'Holdings:' : 'In this feed:'}
+              </span>
+              {quickSymbols.map((sym) => (
+                <button
+                  key={sym}
+                  type="button"
+                  className="news-holding-chip"
+                  onClick={() => applySymbolFilter(sym)}
+                >
+                  {sym}
+                </button>
+              ))}
+            </div>
           </div>
-        )}
+        ) : null}
       </section>
 
       {error && (
-        <p className="error" role="alert">
-          {error}
-        </p>
+        <div className="error news-error-banner" role="alert">
+          <span>{error}</span>
+          <button type="button" className="secondary-button" onClick={reload}>
+            Try again
+          </button>
+        </div>
       )}
 
       {news?.is_stale && (
@@ -251,7 +355,7 @@ export default function NewsPage() {
           </p>
         </section>
       ) : !news && loading ? (
-        <p className="muted">Loading market news…</p>
+        <NewsSkeletonList />
       ) : articles.length === 0 && !error ? (
         <section className="card">
           <p className="muted">
@@ -264,6 +368,7 @@ export default function NewsPage() {
             <NewsArticleCard
               key={article.id}
               article={article}
+              activeSymbol={activeSymbol}
               onFilterSymbol={applySymbolFilter}
             />
           ))}
