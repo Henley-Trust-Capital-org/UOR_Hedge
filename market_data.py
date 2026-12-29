@@ -305,6 +305,7 @@ daily_hot_cache: TTLCache = TTLCache(maxsize=200, ttl=1800)
 daily_checked_cache: TTLCache = TTLCache(maxsize=500, ttl=3600)
 _intraday_stale_cache: LRUCache = LRUCache(maxsize=200)
 _latest_trade_cache: TTLCache = TTLCache(maxsize=200, ttl=120)
+_latest_price_cache: TTLCache = TTLCache(maxsize=200, ttl=120)
 
 _inflight_locks_guard = threading.Lock()
 _inflight_locks: dict[tuple[str, str], threading.Lock] = {}
@@ -321,11 +322,12 @@ def _get_bucket_lock(symbol: str, bucket: str) -> threading.Lock:
 
 
 def _remember_latest_trade(symbol: str, price: float, timestamp: datetime | None) -> None:
-    if timestamp is None:
-        return
-    ts_utc = timestamp.astimezone(timezone.utc) if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+    key = symbol.upper()
     with _bars_cache_lock:
-        _latest_trade_cache[symbol.upper()] = (price, ts_utc)
+        _latest_price_cache[key] = price
+        if timestamp is not None:
+            ts_utc = timestamp.astimezone(timezone.utc) if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+            _latest_trade_cache[key] = (price, ts_utc)
 
 
 def clear_bars_caches() -> None:
@@ -337,6 +339,10 @@ def clear_bars_caches() -> None:
         daily_checked_cache.clear()
         _intraday_stale_cache.clear()
         _latest_trade_cache.clear()
+        _latest_price_cache.clear()
+        raw_history_cache.clear()
+        _raw_history_stale_cache.clear()
+        previous_close_cache.clear()
 
 
 def _parse_feed(name: str) -> DataFeed:
@@ -362,6 +368,38 @@ def _to_utc(ts: datetime) -> datetime:
     return ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
+def _request_bars(
+    symbol_or_symbols: str | list[str],
+    timeframe: TimeFrame,
+    start: datetime | date,
+    end: datetime,
+    limit: int,
+    preferred_feed: DataFeed,
+    adjustment: Adjustment = Adjustment.SPLIT,
+):
+    """ONE Alpaca bars request with an explicit limit, falling back SIP -> IEX. Returns (barset, feed name)."""
+    feeds_to_try = [preferred_feed]
+    if preferred_feed == DataFeed.SIP:
+        feeds_to_try.append(DataFeed.IEX)  # the free plan rejects recent SIP data
+
+    for index, feed in enumerate(feeds_to_try):
+        try:
+            req = StockBarsRequest(
+                symbol_or_symbols=symbol_or_symbols,
+                timeframe=timeframe,
+                start=start,
+                end=end,
+                limit=limit,
+                adjustment=adjustment,
+                feed=feed,
+            )
+            return stock_data_client.get_stock_bars(req), feed.value
+        except APIError:
+            if index == len(feeds_to_try) - 1:
+                raise
+    raise AssertionError("unreachable")
+
+
 def _fetch_bars_from_alpaca(
     symbol: str,
     timeframe: TimeFrame,
@@ -370,34 +408,9 @@ def _fetch_bars_from_alpaca(
     limit: int,
     preferred_feed: DataFeed,
 ) -> tuple[list, str]:
-    """Fetch bars in ONE Alpaca call with explicit limit and split adjustment, falling back SIP -> IEX."""
-    feeds_to_try = [preferred_feed]
-    if preferred_feed == DataFeed.SIP:
-        feeds_to_try.append(DataFeed.IEX)
-
-    last_error: Exception | None = None
-    for feed in feeds_to_try:
-        try:
-            req = StockBarsRequest(
-                symbol_or_symbols=symbol,
-                timeframe=timeframe,
-                start=start,
-                end=end,
-                limit=limit,
-                adjustment=Adjustment.SPLIT,
-                feed=feed,
-            )
-            barset = stock_data_client.get_stock_bars(req)
-            return _extract_symbol_bars(barset, symbol), feed.value
-        except APIError as err:
-            last_error = err
-            # If SIP is rejected by subscription/entitlement on free plan, retry with IEX
-            if feed == DataFeed.SIP and DataFeed.IEX in feeds_to_try:
-                continue
-            raise
-    if last_error is not None:
-        raise last_error
-    return [], preferred_feed.value
+    """Split-adjusted bars for one symbol in ONE Alpaca call."""
+    barset, feed = _request_bars(symbol, timeframe, start, end, limit, preferred_feed)
+    return _extract_symbol_bars(barset, symbol), feed
 
 
 def _sanitize_intraday_bars(raw_bars: list, max_sessions: int) -> tuple[list[dict], date | None]:
@@ -762,3 +775,164 @@ def refresh_symbol_daily_bars(symbol: str) -> list[tuple[date, float, int]]:
             daily_hot_cache[symbol] = {"rows": rows, "feed": used_feed}
             daily_checked_cache[symbol] = True
         return rows
+
+
+# ---------- Unadjusted daily closes (Dashboard equity curve and daily P/L) ----------
+#
+# RAW closes on purpose: members' SPLIT transactions already change their share count on the ex-date,
+# so raw shares x raw closes is right on both sides of a split. Split-adjusted closes would count it twice.
+
+BENCHMARK_SYMBOL = "SPY"
+raw_history_cache: TTLCache = TTLCache(maxsize=200, ttl=1800)
+_raw_history_stale_cache: LRUCache = LRUCache(maxsize=200)
+previous_close_cache: TTLCache = TTLCache(maxsize=200, ttl=600)
+
+
+def _parse_daily_closes(barset, symbols: list[str]) -> dict[str, dict[date, float]]:
+    """{symbol: {New York trading date: close}}. Symbols Alpaca has no bars for get an empty dict."""
+    return {
+        symbol: {
+            _to_utc(bar.timestamp).astimezone(NEW_YORK).date(): float(bar.close)
+            for bar in _extract_symbol_bars(barset, symbol)
+        }
+        for symbol in symbols
+    }
+
+
+def completed_trading_days(trading_dates: list[date], now_utc: datetime) -> list[date]:
+    """Trading dates whose close is final: every day before today, plus today once it has settled (16:16 ET)."""
+    now_et = now_utc.astimezone(NEW_YORK)
+    today = now_et.date()
+    settled = now_et.weekday() < 5 and now_et.time() >= DAILY_SETTLE_TIME_ET
+    return [day for day in trading_dates if day < today or (day == today and settled)]
+
+
+def current_and_previous_sessions(trading_dates: list[date], now_utc: datetime) -> tuple[date | None, date | None]:
+    """(session live prices belong to, the session before it).
+
+    Today counts once Alpaca has a bar for it. Otherwise (weekend, holiday, before the open) live prices are
+    still the last session's, so its change is measured against the session before that.
+    """
+    today = now_utc.astimezone(NEW_YORK).date()
+    past = [day for day in trading_dates if day < today]
+    if today in trading_dates:
+        return today, (past[-1] if past else None)
+    if len(past) < 2:
+        return (past[-1] if past else None), None
+    return past[-1], past[-2]
+
+
+def get_raw_close_history(symbols: list[str], start_day: date) -> dict:
+    """Unadjusted daily closes for every symbol from start_day to now, in ONE batched Alpaca call.
+
+    Cached for 30 minutes. The key includes whether today's close has settled, so crossing 16:16 ET refetches.
+    If Alpaca fails, the last good answer for the same symbols is served with is_stale=True.
+    """
+    symbols = sorted(set(symbols))
+    now_utc = datetime.now(timezone.utc)
+    now_et = now_utc.astimezone(NEW_YORK)
+    settled = now_et.weekday() < 5 and now_et.time() >= DAILY_SETTLE_TIME_ET
+    key = (tuple(symbols), start_day, now_et.date(), settled)
+    stale_key = (tuple(symbols), start_day)
+
+    def answer(entry, cache_source, is_stale):
+        return {"closes": entry["closes"], "feed": entry["feed"], "cache_source": cache_source, "is_stale": is_stale}
+
+    with _bars_cache_lock:
+        cached = raw_history_cache.get(key)
+    if cached is not None:
+        return answer(cached, "ram", False)
+
+    with _get_bucket_lock("|".join(symbols) + f"@{start_day}", "RAW_HISTORY"):
+        with _bars_cache_lock:
+            cached = raw_history_cache.get(key)
+        if cached is not None:
+            return answer(cached, "ram", False)
+
+        fetch_start = start_day - timedelta(days=5)  # never after `end`, even for someone who joined today
+        days = (now_et.date() - fetch_start).days + 10
+        try:
+            barset, feed = _request_bars(
+                symbols,
+                TimeFrame.Day,
+                start=fetch_start,
+                end=now_utc - timedelta(minutes=16),
+                limit=len(symbols) * days,  # explicit: every symbol's bars fit, so no surprise extra pages
+                preferred_feed=DataFeed.SIP,
+                adjustment=Adjustment.RAW,
+            )
+        except (APIError, RequestException) as err:
+            with _bars_cache_lock:
+                stale = _raw_history_stale_cache.get(stale_key)
+            if stale is not None:
+                return answer(stale, "ram", True)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch historical prices from the market data provider. Try again shortly.",
+            ) from err
+
+        entry = {"closes": _parse_daily_closes(barset, symbols), "feed": feed}
+        with _bars_cache_lock:
+            raw_history_cache[key] = entry
+            _raw_history_stale_cache[stale_key] = entry
+        return answer(entry, "alpaca", False)
+
+
+def _fetch_recent_daily_bars(symbols: list[str]) -> dict[str, dict[date, float]]:
+    """Unadjusted daily closes for the last two weeks, in ONE batched Alpaca call."""
+    now_utc = datetime.now(timezone.utc)
+    barset, _feed = _request_bars(
+        symbols,
+        TimeFrame.Day,
+        start=now_utc - timedelta(days=14),
+        end=now_utc - timedelta(minutes=16),
+        limit=len(symbols) * 16,
+        preferred_feed=DataFeed.SIP,
+        adjustment=Adjustment.RAW,
+    )
+    return _parse_daily_closes(barset, symbols)
+
+
+def get_previous_session_closes(symbols: list[str]) -> dict | None:
+    """Each symbol's unadjusted close at the end of the previous session, for the Daily P/L card.
+
+    Returns {"current_session", "previous_session", "closes": {symbol: close}}, or None if Alpaca can't say.
+    A symbol with no bar that day (e.g. halted) uses its last close before it. Cached for 10 minutes.
+    """
+    wanted = sorted(set(symbols) | {BENCHMARK_SYMBOL})  # SPY trades every session, so it defines the calendar
+    now_utc = datetime.now(timezone.utc)
+    now_et = now_utc.astimezone(NEW_YORK)
+    key = (tuple(wanted), now_et.date(), now_et.weekday() < 5 and now_et.time() >= MARKET_OPEN_ET)
+
+    with _bars_cache_lock:
+        cached = previous_close_cache.get(key)
+    if cached is not None:
+        return cached
+
+    try:
+        closes = _fetch_recent_daily_bars(wanted)
+    except (APIError, RequestException):
+        return None
+
+    current, previous = current_and_previous_sessions(sorted(closes.get(BENCHMARK_SYMBOL, {})), now_utc)
+    if previous is None:
+        return None
+    previous_closes = {}
+    for symbol in symbols:
+        earlier = [day for day in closes.get(symbol, {}) if day <= previous]
+        if earlier:
+            previous_closes[symbol] = closes[symbol][max(earlier)]
+
+    result = {"current_session": current, "previous_session": previous, "closes": previous_closes}
+    with _bars_cache_lock:
+        previous_close_cache[key] = result
+    return result
+
+
+def get_cached_latest_prices(symbols: list[str]) -> dict[str, float] | None:
+    """Last trade prices already fetched by /portfolio (no new Alpaca call). None if any symbol isn't cached."""
+    with _bars_cache_lock:
+        cached = {symbol.upper(): _latest_price_cache.get(symbol.upper()) for symbol in symbols}
+    if any(price is None for price in cached.values()):
+        return None
+    return cached
