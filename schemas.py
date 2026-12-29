@@ -51,7 +51,32 @@ class PortfolioResponse(BaseModel):
     holdings_value: float
     pending_dividends: float  # owed for past ex-dates, paid into cash on each pay date
     total_equity: float
+    daily_pl: float | None = None
+    daily_pl_pct: float | None = None
     holdings: list[HoldingResponse]
+
+
+PortfolioHistoryRange = Literal["1W", "1M", "3M", "YTD", "ALL"]
+
+
+class PortfolioHistoryPoint(BaseModel):
+    date: str
+    portfolio_value: float
+    cash: float
+    invested_value: float
+    pending_dividends: float
+    benchmark_value: float
+
+
+class PortfolioHistoryResponse(BaseModel):
+    range: PortfolioHistoryRange
+    starting_cash: float
+    benchmark_symbol: str
+    benchmark_start_date: str
+    cache_source: Literal["ram", "alpaca"]
+    is_stale: bool
+    feed_note: str
+    points: list[PortfolioHistoryPoint]
 
 class LeaderboardEntry(BaseModel):
     rank: int
