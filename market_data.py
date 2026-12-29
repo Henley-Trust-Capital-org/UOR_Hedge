@@ -1,4 +1,6 @@
 """Everything that talks to Alpaca lives here."""
+import html
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -11,8 +13,10 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import Adjustment, CorporateActionsType, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
+from alpaca.data.historical.news import NewsClient
 from alpaca.data.requests import (
     CorporateActionsRequest,
+    NewsRequest,
     StockBarsRequest,
     StockLatestQuoteRequest,
     StockLatestTradeRequest,
@@ -44,6 +48,7 @@ trading_client = TradingClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, paper=True, ra
 
 # Splits and dividends. raw_data=True for the same reason, and because alpaca-py's models drop each action's id
 corporate_actions_client = CorporateActionsClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, raw_data=True)
+news_client = NewsClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
 
 def get_latest_price(symbol: str) -> float:
     """Returns the last traded price for one symbol, or raises a 400 if Alpaca can't price it."""
@@ -936,3 +941,243 @@ def get_cached_latest_prices(symbols: list[str]) -> dict[str, float] | None:
     if any(price is None for price in cached.values()):
         return None
     return cached
+
+
+# ---------- Market news (Alpaca News API + shared 3-minute TTL cache) ----------
+
+MAX_HOLDINGS_NEWS_SYMBOLS = 15
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z!][^>]*>")
+_WHITESPACE_RE = re.compile(r"\s+")
+_IMAGE_SIZE_PRIORITY = {"thumb": 0, "small": 1, "large": 2}
+
+_news_cache_lock = threading.RLock()
+news_cache: TTLCache = TTLCache(maxsize=100, ttl=180)
+_news_stale_cache: LRUCache = LRUCache(maxsize=50)
+
+_news_inflight_guard = threading.Lock()
+_news_inflight_locks: dict[tuple, threading.Lock] = {}
+
+
+def _get_news_lock(cache_key: tuple) -> threading.Lock:
+    with _news_inflight_guard:
+        lock = _news_inflight_locks.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _news_inflight_locks[cache_key] = lock
+        return lock
+
+
+def clear_news_caches() -> None:
+    """Clear shared market news caches (used by tests)."""
+    with _news_cache_lock:
+        news_cache.clear()
+        _news_stale_cache.clear()
+
+
+def _iso_utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_iso_utc(value) -> str:
+    if isinstance(value, datetime):
+        dt_utc = value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt_utc = parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+            return dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            return raw
+    return _iso_utc_now()
+
+
+def _field(obj, name: str, default=None):
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _sanitize_news_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    unescaped = html.unescape(str(raw))
+    stripped = _HTML_TAG_RE.sub(" ", unescaped)
+    return _WHITESPACE_RE.sub(" ", html.unescape(stripped)).strip()
+
+
+def _safe_http_url(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if cleaned.startswith(("https://", "http://")):
+        return cleaned
+    return None
+
+
+def _pick_thumbnail_url(images) -> str | None:
+    if not images:
+        return None
+    candidates: list[tuple[int, str]] = []
+    for img in images:
+        url = _safe_http_url(_field(img, "url"))
+        if not url:
+            continue
+        raw_size = _field(img, "size", "")
+        size_str = getattr(raw_size, "value", raw_size)
+        rank = _IMAGE_SIZE_PRIORITY.get(str(size_str).lower(), 3)
+        candidates.append((rank, url))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[0][1]
+
+
+def _extract_raw_articles(news_set) -> list:
+    if hasattr(news_set, "data") and isinstance(news_set.data, dict):
+        return list(news_set.data.get("news", []))
+    if isinstance(news_set, dict):
+        return list(news_set.get("news", []))
+    return list(news_set)
+
+
+def _normalize_article(item) -> dict:
+    raw_symbols = _field(item, "symbols") or []
+    symbols = list(
+        dict.fromkeys(
+            sym.strip().upper()
+            for sym in raw_symbols
+            if isinstance(sym, str) and sym.strip()
+        )
+    )
+    return {
+        "id": _field(item, "id", ""),
+        "headline": _sanitize_news_text(_field(item, "headline")),
+        "summary": _sanitize_news_text(_field(item, "summary")),
+        "source": _sanitize_news_text(_field(item, "source")),
+        "author": _sanitize_news_text(_field(item, "author")),
+        "url": _safe_http_url(_field(item, "url")) or "",
+        "image_url": _pick_thumbnail_url(_field(item, "images")),
+        "symbols": symbols,
+        "created_at": _format_iso_utc(_field(item, "created_at")),
+    }
+
+
+def get_top_held_symbols(user_id: str, max_symbols: int = MAX_HOLDINGS_NEWS_SYMBOLS) -> list[str]:
+    """Return the user's top active ticker symbols by estimated value, closing the DB session immediately."""
+    with SessionLocal() as db:
+        rows = (
+            db.query(models.Portfolio.symbol, models.Portfolio.quantity, models.Portfolio.average_buy_price)
+            .filter(models.Portfolio.user_id == user_id)
+            .all()
+        )
+
+    scored: list[tuple[float, str]] = []
+    with _bars_cache_lock:
+        price_snapshot = dict(_latest_price_cache)
+
+    for symbol, quantity, avg_buy_price in rows:
+        qty = float(quantity)
+        if qty <= 0:
+            continue
+        sym = symbol.upper()
+        unit_price = price_snapshot.get(sym, float(avg_buy_price))
+        scored.append((qty * unit_price, sym))
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [sym for _, sym in scored[:max_symbols]]
+
+
+def get_market_news(
+    scope: str = "all",
+    symbols: list[str] | None = None,
+    limit: int = 25,
+) -> dict:
+    """Fetch sanitized market news from Alpaca with a shared 3-minute TTL cache and stale fallback."""
+    clamped_limit = max(1, min(int(limit), 50))
+    unique_symbols = sorted({s.strip().upper() for s in (symbols or []) if s and s.strip()})
+
+    if scope == "holdings" and not unique_symbols:
+        return {
+            "scope": "holdings",
+            "applied_symbols": [],
+            "cache_source": "none",
+            "is_stale": False,
+            "fetched_at": _iso_utc_now(),
+            "articles": [],
+        }
+
+    if unique_symbols:
+        symbols_csv = ",".join(unique_symbols)
+        cache_key: tuple = ("symbols", symbols_csv, clamped_limit)
+    else:
+        symbols_csv = None
+        cache_key = ("all", clamped_limit)
+
+    with _news_cache_lock:
+        cached = news_cache.get(cache_key)
+    if cached is not None:
+        return {
+            "scope": scope,
+            "applied_symbols": unique_symbols,
+            "cache_source": "ram",
+            "is_stale": False,
+            "fetched_at": cached["fetched_at"],
+            "articles": cached["articles"],
+        }
+
+    with _get_news_lock(cache_key):
+        with _news_cache_lock:
+            cached = news_cache.get(cache_key)
+        if cached is not None:
+            return {
+                "scope": scope,
+                "applied_symbols": unique_symbols,
+                "cache_source": "ram",
+                "is_stale": False,
+                "fetched_at": cached["fetched_at"],
+                "articles": cached["articles"],
+            }
+
+        req_kwargs: dict = {
+            "limit": clamped_limit,
+            "sort": "desc",
+            "include_content": False,
+        }
+        if symbols_csv is not None:
+            req_kwargs["symbols"] = symbols_csv
+
+        try:
+            news_set = news_client.get_news(NewsRequest(**req_kwargs))
+        except (APIError, RequestException) as err:
+            with _news_cache_lock:
+                stale = _news_stale_cache.get(cache_key)
+            if stale is not None:
+                return {
+                    "scope": scope,
+                    "applied_symbols": unique_symbols,
+                    "cache_source": "ram",
+                    "is_stale": True,
+                    "fetched_at": stale["fetched_at"],
+                    "articles": stale["articles"],
+                }
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch market news from the data provider. Try again shortly.",
+            ) from err
+
+        articles = [_normalize_article(item) for item in _extract_raw_articles(news_set)]
+        entry = {"articles": articles, "fetched_at": _iso_utc_now()}
+        with _news_cache_lock:
+            news_cache[cache_key] = entry
+            _news_stale_cache[cache_key] = entry
+
+        return {
+            "scope": scope,
+            "applied_symbols": unique_symbols,
+            "cache_source": "alpaca",
+            "is_stale": False,
+            "fetched_at": entry["fetched_at"],
+            "articles": articles,
+        }

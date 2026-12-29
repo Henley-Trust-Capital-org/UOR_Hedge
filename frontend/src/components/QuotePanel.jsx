@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { formatMoney } from '../format.js'
 
 // Live prices for the selected stock: what you'd pay (ask) and what you'd get (bid)
@@ -32,6 +33,9 @@ export default function QuotePanel({ symbol, quote, error, loading, updatedAt, o
         </div>
         <div className="refresh">
           {updatedAt && <span className="muted">Updated {updatedAt.toLocaleTimeString()}</span>}
+          <Link to={`/news?symbol=${encodeURIComponent(quote.symbol)}`} className="secondary-button quote-news-link">
+            News
+          </Link>
           <button type="button" className="secondary-button" onClick={onRefresh}>
             Refresh
           </button>

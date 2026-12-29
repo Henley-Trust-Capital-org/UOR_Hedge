@@ -1,19 +1,44 @@
-from typing import Annotated
+import re
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Path, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
 
 import models
 import schemas
-from dependencies import get_current_user
+from dependencies import get_current_user, get_current_user_id
 from market_data import (
     get_bid_and_ask,
     get_company_names,
     get_historical_bars,
     get_latest_price,
+    get_market_news,
+    get_top_held_symbols,
     get_tradable_stocks,
 )
 
 router = APIRouter(prefix="/market", tags=["Market Data"])
+_SYMBOL_RE = re.compile(r"^[A-Z.]{1,10}$")
+
+
+@router.get("/news", response_model=schemas.MarketNewsResponse)
+def list_market_news(
+    scope: Annotated[Literal["all", "holdings"], Query(description="News feed scope: all or holdings")] = "all",
+    symbol: Annotated[str | None, Query(max_length=16, description="Optional single ticker override, e.g. NVDA")] = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 25,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Sanitized, cached market news across all stocks, the member's holdings, or a single ticker."""
+    if symbol is not None and symbol.strip():
+        cleaned = symbol.strip().upper()
+        if not _SYMBOL_RE.fullmatch(cleaned):
+            raise HTTPException(status_code=422, detail=f"Invalid ticker symbol '{symbol}'.")
+        return get_market_news(scope="symbol", symbols=[cleaned], limit=limit)
+
+    if scope == "holdings":
+        held_symbols = get_top_held_symbols(user_id)
+        return get_market_news(scope="holdings", symbols=held_symbols, limit=limit)
+
+    return get_market_news(scope="all", symbols=None, limit=limit)
 
 
 @router.get("/bars/{symbol}", response_model=schemas.MarketBarsResponse)
