@@ -1,8 +1,11 @@
+import { lazy, Suspense } from 'react'
 import { Link } from 'react-router-dom'
 import Change from '../components/Change.jsx'
 import StatTile from '../components/StatTile.jsx'
 import { formatMoney, formatPercent, formatShares } from '../format.js'
 import { usePortfolio } from '../hooks/usePortfolio.js'
+
+const AssetAllocationChart = lazy(() => import('../components/AssetAllocationChart.jsx'))
 
 export default function DashboardPage() {
   const { portfolio, error, refreshing, updatedAt, refresh } = usePortfolio()
@@ -56,60 +59,74 @@ export default function DashboardPage() {
         </StatTile>
       </div>
 
-      <section className="card">
-        <h2>Holdings</h2>
-        {holdings.length === 0 ? (
-          <p className="muted">
-            You don’t own any stocks yet. <Link to="/trade">Make your first trade</Link> to start building your
-            portfolio.
-          </p>
-        ) : (
-          <div className="table-scroll">
-            <table className="holdings-table">
-              <thead>
-                <tr>
-                  <th scope="col">Symbol</th>
-                  <th scope="col">Shares</th>
-                  <th scope="col">Avg cost</th>
-                  <th scope="col">Price</th>
-                  <th scope="col">Market value</th>
-                  <th scope="col">Unrealized P/L</th>
-                  <th scope="col">% of portfolio</th>
-                </tr>
-              </thead>
-              <tbody>
-                {holdings.map((holding) => {
-                  const cost = holding.quantity * holding.average_buy_price
-                  return (
-                    <tr key={holding.symbol}>
-                      <th scope="row">
-                        <Link to={`/trade?symbol=${holding.symbol}`}>{holding.symbol}</Link>
-                        {holding.name && (
-                          // title: hovering shows the full name when it's cut short
-                          <span className="company-name" title={holding.name}>
-                            {holding.name}
-                          </span>
-                        )}
-                      </th>
-                      <td>{formatShares(holding.quantity)}</td>
-                      <td>{formatMoney(holding.average_buy_price)}</td>
-                      <td>{formatMoney(holding.current_price)}</td>
-                      <td>{formatMoney(holding.market_value)}</td>
-                      <td>
-                        <Change
-                          amount={holding.unrealized_profit_loss}
-                          percent={cost > 0 ? (holding.unrealized_profit_loss / cost) * 100 : undefined}
-                        />
-                      </td>
-                      <td>{formatPercent((holding.market_value / total_equity) * 100)}</td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      <div className="dashboard-grid">
+        <section className="card">
+          <h2>Holdings</h2>
+          {holdings.length === 0 ? (
+            <p className="muted">
+              You don’t own any stocks yet. <Link to="/trade">Make your first trade</Link> to start building your
+              portfolio.
+            </p>
+          ) : (
+            <div className="table-scroll">
+              <table className="holdings-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Symbol</th>
+                    <th scope="col">Shares</th>
+                    <th scope="col">Avg cost</th>
+                    <th scope="col">Price</th>
+                    <th scope="col">Market value</th>
+                    <th scope="col">Unrealized P/L</th>
+                    <th scope="col">% of portfolio</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {holdings.map((holding) => {
+                    const cost = holding.quantity * holding.average_buy_price
+                    return (
+                      <tr key={holding.symbol}>
+                        <th scope="row">
+                          <Link to={`/trade?symbol=${holding.symbol}`}>{holding.symbol}</Link>
+                          {holding.name && (
+                            // title: hovering shows the full name when it's cut short
+                            <span className="company-name" title={holding.name}>
+                              {holding.name}
+                            </span>
+                          )}
+                        </th>
+                        <td>{formatShares(holding.quantity)}</td>
+                        <td>{formatMoney(holding.average_buy_price)}</td>
+                        <td>{formatMoney(holding.current_price)}</td>
+                        <td>{formatMoney(holding.market_value)}</td>
+                        <td>
+                          <Change
+                            amount={holding.unrealized_profit_loss}
+                            percent={cost > 0 ? (holding.unrealized_profit_loss / cost) * 100 : undefined}
+                          />
+                        </td>
+                        <td>{formatPercent((holding.market_value / total_equity) * 100)}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        <section className="card">
+          <h2>Asset Allocation</h2>
+          <Suspense fallback={<p className="muted">Loading chart…</p>}>
+            <AssetAllocationChart
+              cashBalance={cash_balance}
+              holdings={holdings}
+              pendingDividends={pending_dividends}
+              totalEquity={total_equity}
+            />
+          </Suspense>
+        </section>
+      </div>
     </div>
   )
 }
