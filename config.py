@@ -16,6 +16,7 @@ DEFAULT_JWT_SECRET_KEY = "super-secret-key-change-in-production"
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY", DEFAULT_JWT_SECRET_KEY)
 ALPACA_API_KEY = os.getenv("ALPACA_API_KEY")
 ALPACA_SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
+ALPACA_DATA_FEED = os.getenv("ALPACA_DATA_FEED", "iex").strip().lower()
 STARTING_CASH = Decimal("10000.00")  # Paper capital every new member starts with
 
 # Websites allowed to call this API from a browser, comma-separated, e.g. "https://uor-hedge.pages.dev".

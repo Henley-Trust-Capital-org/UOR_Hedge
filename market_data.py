@@ -1,11 +1,14 @@
 """Everything that talks to Alpaca lives here."""
+import threading
 import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as dt_time
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from alpaca.common.exceptions import APIError
-from alpaca.data.enums import Adjustment, CorporateActionsType
+from alpaca.data.enums import Adjustment, CorporateActionsType, DataFeed
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.requests import (
@@ -14,14 +17,19 @@ from alpaca.data.requests import (
     StockLatestQuoteRequest,
     StockLatestTradeRequest,
 )
-from alpaca.data.timeframe import TimeFrame
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import AssetClass, AssetStatus
 from alpaca.trading.requests import GetAssetsRequest
+from cachetools import LRUCache, TTLCache
 from fastapi import HTTPException, status
 from requests.exceptions import RequestException
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from config import ALPACA_API_KEY, ALPACA_SECRET_KEY
+import models
+from config import ALPACA_API_KEY, ALPACA_DATA_FEED, ALPACA_SECRET_KEY
+from database import SessionLocal
 from money import to_decimal
 
 if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
@@ -42,7 +50,10 @@ def get_latest_price(symbol: str) -> float:
     try:
         request_params = StockLatestTradeRequest(symbol_or_symbols=symbol)
         latest_trade = stock_data_client.get_stock_latest_trade(request_params)
-        return float(latest_trade[symbol].price)
+        trade = latest_trade[symbol]
+        price = float(trade.price)
+        _remember_latest_trade(symbol, price, getattr(trade, "timestamp", None))
+        return price
     except (APIError, KeyError) as err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -57,7 +68,13 @@ def get_latest_prices(symbols: list[str]) -> dict[str, float]:
     try:
         request_params = StockLatestTradeRequest(symbol_or_symbols=symbols)
         latest_trades = stock_data_client.get_stock_latest_trade(request_params)
-        return {symbol: float(latest_trades[symbol].price) for symbol in symbols}
+        prices = {}
+        for symbol in symbols:
+            trade = latest_trades[symbol]
+            price = float(trade.price)
+            _remember_latest_trade(symbol, price, getattr(trade, "timestamp", None))
+            prices[symbol] = price
+        return prices
     except (APIError, KeyError) as err:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -270,3 +287,478 @@ def _to_corporate_action(item: dict, kind: str, **amount) -> CorporateAction:
         payable_date=date.fromisoformat(payable_date) if payable_date else ex_date,
         **amount,
     )
+
+
+# ---------- Historical price + volume bars (Trade page chart, hybrid RAM + DB cache) ----------
+
+NEW_YORK = ZoneInfo("America/New_York")
+MARKET_OPEN_ET = dt_time(9, 30)
+MARKET_CLOSE_ET = dt_time(16, 0)
+DAILY_SETTLE_TIME_ET = dt_time(16, 16)  # 16 minutes past 16:00 ET so SIP daily bar is outside the 15-min window
+
+DAILY_RANGE_DAYS = {"1M": 30, "1Y": 365, "5Y": 1825}
+
+_bars_cache_lock = threading.RLock()
+intraday_1d_cache: TTLCache = TTLCache(maxsize=100, ttl=180)
+intraday_1w_cache: TTLCache = TTLCache(maxsize=100, ttl=900)
+daily_hot_cache: TTLCache = TTLCache(maxsize=200, ttl=1800)
+daily_checked_cache: TTLCache = TTLCache(maxsize=500, ttl=3600)
+_intraday_stale_cache: LRUCache = LRUCache(maxsize=200)
+_latest_trade_cache: TTLCache = TTLCache(maxsize=200, ttl=120)
+
+_inflight_locks_guard = threading.Lock()
+_inflight_locks: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _get_bucket_lock(symbol: str, bucket: str) -> threading.Lock:
+    key = (symbol, bucket)
+    with _inflight_locks_guard:
+        lock = _inflight_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _inflight_locks[key] = lock
+        return lock
+
+
+def _remember_latest_trade(symbol: str, price: float, timestamp: datetime | None) -> None:
+    if timestamp is None:
+        return
+    ts_utc = timestamp.astimezone(timezone.utc) if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+    with _bars_cache_lock:
+        _latest_trade_cache[symbol.upper()] = (price, ts_utc)
+
+
+def clear_bars_caches() -> None:
+    """Clear all historical bar caches and latest-trade cache (used by tests)."""
+    with _bars_cache_lock:
+        intraday_1d_cache.clear()
+        intraday_1w_cache.clear()
+        daily_hot_cache.clear()
+        daily_checked_cache.clear()
+        _intraday_stale_cache.clear()
+        _latest_trade_cache.clear()
+
+
+def _parse_feed(name: str) -> DataFeed:
+    return DataFeed.SIP if name == "sip" else DataFeed.IEX
+
+
+def _volume_note_for(feed_name: str) -> str:
+    return "IEX venue volume only" if feed_name == "iex" else "Consolidated US market volume"
+
+
+def _extract_symbol_bars(barset, symbol: str) -> list:
+    if hasattr(barset, "data") and isinstance(barset.data, dict):
+        return list(barset.data.get(symbol, []))
+    if isinstance(barset, dict):
+        return list(barset.get(symbol, []))
+    try:
+        return list(barset[symbol])
+    except KeyError:
+        return []
+
+
+def _to_utc(ts: datetime) -> datetime:
+    return ts.astimezone(timezone.utc) if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
+def _fetch_bars_from_alpaca(
+    symbol: str,
+    timeframe: TimeFrame,
+    start: datetime | date,
+    end: datetime,
+    limit: int,
+    preferred_feed: DataFeed,
+) -> tuple[list, str]:
+    """Fetch bars in ONE Alpaca call with explicit limit and split adjustment, falling back SIP -> IEX."""
+    feeds_to_try = [preferred_feed]
+    if preferred_feed == DataFeed.SIP:
+        feeds_to_try.append(DataFeed.IEX)
+
+    last_error: Exception | None = None
+    for feed in feeds_to_try:
+        try:
+            req = StockBarsRequest(
+                symbol_or_symbols=symbol,
+                timeframe=timeframe,
+                start=start,
+                end=end,
+                limit=limit,
+                adjustment=Adjustment.SPLIT,
+                feed=feed,
+            )
+            barset = stock_data_client.get_stock_bars(req)
+            return _extract_symbol_bars(barset, symbol), feed.value
+        except APIError as err:
+            last_error = err
+            # If SIP is rejected by subscription/entitlement on free plan, retry with IEX
+            if feed == DataFeed.SIP and DataFeed.IEX in feeds_to_try:
+                continue
+            raise
+    if last_error is not None:
+        raise last_error
+    return [], preferred_feed.value
+
+
+def _sanitize_intraday_bars(raw_bars: list, max_sessions: int) -> tuple[list[dict], date | None]:
+    """Filter to regular US market hours (09:30-16:00 ET), keep latest sessions, dedupe & sort ascending."""
+    regular: list[tuple[date, int, float, int]] = []
+    for bar in raw_bars:
+        ts_utc = _to_utc(bar.timestamp)
+        ts_et = ts_utc.astimezone(NEW_YORK)
+        if MARKET_OPEN_ET <= ts_et.time() <= MARKET_CLOSE_ET:
+            regular.append((ts_et.date(), int(ts_utc.timestamp()), round(float(bar.close), 4), int(bar.volume)))
+
+    if not regular:
+        return [], None
+
+    session_dates = sorted({row[0] for row in regular})
+    kept_dates = set(session_dates[-max_sessions:])
+    by_time: dict[int, dict] = {}
+    for session_date, unix_ts, close_val, vol_val in regular:
+        if session_date in kept_dates:
+            by_time[unix_ts] = {"time": unix_ts, "close": close_val, "volume": vol_val}
+
+    ordered = [by_time[ts] for ts in sorted(by_time)]
+    return ordered, session_dates[-1]
+
+
+def _stitch_live_snapshot(symbol: str, bars: list[dict], session_date: date | None) -> list[dict]:
+    """Append or update the right edge of 1D bars from the cached latest trade without extra Alpaca calls."""
+    if not bars or session_date is None:
+        return list(bars)
+
+    with _bars_cache_lock:
+        cached_trade = _latest_trade_cache.get(symbol)
+    if cached_trade is None:
+        return list(bars)
+
+    price, ts_utc = cached_trade
+    ts_et = ts_utc.astimezone(NEW_YORK)
+    if ts_et.date() != session_date or not (MARKET_OPEN_ET <= ts_et.time() <= MARKET_CLOSE_ET):
+        return list(bars)
+
+    trade_unix = int(ts_utc.timestamp())
+    last_bar = bars[-1]
+    if trade_unix < last_bar["time"]:
+        return list(bars)
+
+    stitched = [dict(bar) for bar in bars]
+    if trade_unix == last_bar["time"]:
+        stitched[-1]["close"] = round(price, 4)
+    else:
+        stitched.append({"time": trade_unix, "close": round(price, 4), "volume": 0})
+    return stitched
+
+
+def _latest_completed_trading_day(now_utc: datetime) -> date:
+    """Most recent US weekday whose closing bar is settled (after 16:16 ET)."""
+    now_et = now_utc.astimezone(NEW_YORK)
+    candidate = now_et.date()
+    if now_et.weekday() < 5 and now_et.time() >= DAILY_SETTLE_TIME_ET:
+        return candidate
+    candidate -= timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate -= timedelta(days=1)
+    return candidate
+
+
+def _read_daily_bars_from_db(symbol: str) -> list[tuple[date, float, int]]:
+    with SessionLocal() as db:
+        rows = (
+            db.query(models.DailyBar)
+            .filter(models.DailyBar.symbol == symbol)
+            .order_by(models.DailyBar.bar_date.asc())
+            .all()
+        )
+        return [(row.bar_date, round(float(row.close), 4), int(row.volume)) for row in rows]
+
+
+def _bulk_insert_daily_bars(symbol: str, rows: list[tuple[date, float, int]]) -> None:
+    if not rows:
+        return
+    payload = [
+        {
+            "symbol": symbol,
+            "bar_date": bar_date,
+            "close": to_decimal(close_val),
+            "volume": int(vol_val),
+        }
+        for bar_date, close_val, vol_val in rows
+    ]
+    with SessionLocal() as db:
+        dialect = db.bind.dialect.name if db.bind is not None else "sqlite"
+        if dialect == "postgresql":
+            stmt = pg_insert(models.DailyBar).values(payload).on_conflict_do_nothing(
+                index_elements=["symbol", "bar_date"]
+            )
+        else:
+            stmt = sqlite_insert(models.DailyBar).values(payload).on_conflict_do_nothing(
+                index_elements=["symbol", "bar_date"]
+            )
+        db.execute(stmt)
+        db.commit()
+
+
+def _parse_alpaca_daily_bars(raw_bars: list) -> list[tuple[date, float, int]]:
+    by_date: dict[date, tuple[float, int]] = {}
+    for bar in raw_bars:
+        bar_date = _to_utc(bar.timestamp).astimezone(NEW_YORK).date()
+        by_date[bar_date] = (round(float(bar.close), 4), int(bar.volume))
+    return [(d, by_date[d][0], by_date[d][1]) for d in sorted(by_date)]
+
+
+def _slice_daily_bars(rows: list[tuple[date, float, int]], range_key: str) -> list[dict]:
+    if not rows:
+        return []
+    days = DAILY_RANGE_DAYS[range_key]
+    cutoff = rows[-1][0] - timedelta(days=days)
+    return [
+        {"time": bar_date.isoformat(), "close": close_val, "volume": vol_val}
+        for bar_date, close_val, vol_val in rows
+        if bar_date >= cutoff
+    ]
+
+
+def _get_intraday_bars(symbol: str, range_key: str) -> dict:
+    cache = intraday_1d_cache if range_key == "1D" else intraday_1w_cache
+    stale_key = (symbol, range_key)
+
+    with _bars_cache_lock:
+        cached = cache.get(symbol)
+    if cached is not None:
+        bars = _stitch_live_snapshot(symbol, cached["bars"], cached["session_date"]) if range_key == "1D" else list(cached["bars"])
+        return {
+            "symbol": symbol,
+            "range": range_key,
+            "feed": cached["feed"],
+            "cache_source": "ram",
+            "is_delayed": cached["is_delayed"],
+            "is_stale": False,
+            "volume_note": _volume_note_for(cached["feed"]),
+            "bars": bars,
+        }
+
+    with _get_bucket_lock(symbol, range_key):
+        with _bars_cache_lock:
+            cached = cache.get(symbol)
+        if cached is not None:
+            bars = _stitch_live_snapshot(symbol, cached["bars"], cached["session_date"]) if range_key == "1D" else list(cached["bars"])
+            return {
+                "symbol": symbol,
+                "range": range_key,
+                "feed": cached["feed"],
+                "cache_source": "ram",
+                "is_delayed": cached["is_delayed"],
+                "is_stale": False,
+                "volume_note": _volume_note_for(cached["feed"]),
+                "bars": bars,
+            }
+
+        now_utc = datetime.now(timezone.utc)
+        preferred_feed = _parse_feed(ALPACA_DATA_FEED)
+        end_dt = now_utc - timedelta(minutes=16) if preferred_feed == DataFeed.SIP else now_utc
+        if range_key == "1D":
+            timeframe = TimeFrame(5, TimeFrameUnit.Minute)
+            start_dt = now_utc - timedelta(days=5)
+            max_sessions = 1
+        else:
+            timeframe = TimeFrame.Hour
+            start_dt = now_utc - timedelta(days=10)
+            max_sessions = 5
+
+        try:
+            raw_bars, used_feed = _fetch_bars_from_alpaca(
+                symbol=symbol,
+                timeframe=timeframe,
+                start=start_dt,
+                end=end_dt,
+                limit=1000,
+                preferred_feed=preferred_feed,
+            )
+        except (APIError, RequestException) as err:
+            with _bars_cache_lock:
+                stale = _intraday_stale_cache.get(stale_key)
+            if stale is not None:
+                bars = _stitch_live_snapshot(symbol, stale["bars"], stale["session_date"]) if range_key == "1D" else list(stale["bars"])
+                return {
+                    "symbol": symbol,
+                    "range": range_key,
+                    "feed": stale["feed"],
+                    "cache_source": "ram",
+                    "is_delayed": stale["is_delayed"],
+                    "is_stale": True,
+                    "volume_note": _volume_note_for(stale["feed"]),
+                    "bars": bars,
+                }
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch historical prices from the market data provider. Try again shortly.",
+            ) from err
+
+        sanitized, session_date = _sanitize_intraday_bars(raw_bars, max_sessions=max_sessions)
+        is_delayed = used_feed == DataFeed.SIP.value
+        entry = {"bars": sanitized, "session_date": session_date, "feed": used_feed, "is_delayed": is_delayed}
+        with _bars_cache_lock:
+            cache[symbol] = entry
+            _intraday_stale_cache[stale_key] = entry
+
+        bars = _stitch_live_snapshot(symbol, sanitized, session_date) if range_key == "1D" else list(sanitized)
+        return {
+            "symbol": symbol,
+            "range": range_key,
+            "feed": used_feed,
+            "cache_source": "alpaca",
+            "is_delayed": is_delayed,
+            "is_stale": False,
+            "volume_note": _volume_note_for(used_feed),
+            "bars": bars,
+        }
+
+
+def _get_daily_bars(symbol: str, range_key: str) -> dict:
+    with _bars_cache_lock:
+        hot = daily_hot_cache.get(symbol)
+    if hot is not None:
+        return {
+            "symbol": symbol,
+            "range": range_key,
+            "feed": hot["feed"],
+            "cache_source": "ram",
+            "is_delayed": True,
+            "is_stale": False,
+            "volume_note": _volume_note_for(hot["feed"]),
+            "bars": _slice_daily_bars(hot["rows"], range_key),
+        }
+
+    with _get_bucket_lock(symbol, "DAILY"):
+        with _bars_cache_lock:
+            hot = daily_hot_cache.get(symbol)
+        if hot is not None:
+            return {
+                "symbol": symbol,
+                "range": range_key,
+                "feed": hot["feed"],
+                "cache_source": "ram",
+                "is_delayed": True,
+                "is_stale": False,
+                "volume_note": _volume_note_for(hot["feed"]),
+                "bars": _slice_daily_bars(hot["rows"], range_key),
+            }
+
+        # Step 2: short DB read (session closes before any outbound HTTP call)
+        db_rows = _read_daily_bars_from_db(symbol)
+        now_utc = datetime.now(timezone.utc)
+        target_day = _latest_completed_trading_day(now_utc)
+        end_dt = now_utc - timedelta(minutes=16)
+
+        with _bars_cache_lock:
+            already_checked = symbol in daily_checked_cache
+
+        used_feed = DataFeed.SIP.value
+        cache_source = "db"
+        is_stale = False
+        all_rows = db_rows
+
+        if not db_rows:
+            # Cold miss: fetch full 5Y history in ONE Alpaca call with explicit limit=2000
+            start_day = now_utc.astimezone(NEW_YORK).date() - timedelta(days=DAILY_RANGE_DAYS["5Y"])
+            try:
+                raw_bars, used_feed = _fetch_bars_from_alpaca(
+                    symbol=symbol,
+                    timeframe=TimeFrame.Day,
+                    start=start_day,
+                    end=end_dt,
+                    limit=2000,
+                    preferred_feed=DataFeed.SIP,
+                )
+            except (APIError, RequestException) as err:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Could not fetch historical prices from the market data provider. Try again shortly.",
+                ) from err
+
+            all_rows = _parse_alpaca_daily_bars(raw_bars)
+            _bulk_insert_daily_bars(symbol, all_rows)
+            with _bars_cache_lock:
+                daily_checked_cache[symbol] = True
+            cache_source = "alpaca"
+        elif db_rows[-1][0] < target_day and not already_checked:
+            # Incremental append: fetch only dates newer than latest stored bar_date
+            gap_start = db_rows[-1][0] + timedelta(days=1)
+            try:
+                raw_bars, used_feed = _fetch_bars_from_alpaca(
+                    symbol=symbol,
+                    timeframe=TimeFrame.Day,
+                    start=gap_start,
+                    end=end_dt,
+                    limit=1000,
+                    preferred_feed=DataFeed.SIP,
+                )
+                new_rows = [row for row in _parse_alpaca_daily_bars(raw_bars) if row[0] > db_rows[-1][0]]
+                if new_rows:
+                    _bulk_insert_daily_bars(symbol, new_rows)
+                    merged = {d: (c, v) for d, c, v in db_rows}
+                    for d, c, v in new_rows:
+                        merged[d] = (c, v)
+                    all_rows = [(d, merged[d][0], merged[d][1]) for d in sorted(merged)]
+                    cache_source = "alpaca"
+                with _bars_cache_lock:
+                    daily_checked_cache[symbol] = True
+            except (APIError, RequestException):
+                # Serve existing DB rows as stale rather than breaking the chart
+                is_stale = True
+                cache_source = "db"
+
+        if not is_stale:
+            with _bars_cache_lock:
+                daily_hot_cache[symbol] = {"rows": all_rows, "feed": used_feed}
+
+        return {
+            "symbol": symbol,
+            "range": range_key,
+            "feed": used_feed,
+            "cache_source": cache_source,
+            "is_delayed": True,
+            "is_stale": is_stale,
+            "volume_note": _volume_note_for(used_feed),
+            "bars": _slice_daily_bars(all_rows, range_key),
+        }
+
+
+def get_historical_bars(symbol: str, range_key: str) -> dict:
+    """Fetch price + volume bars for one of the 5 fixed ranges using hybrid RAM + DB caching."""
+    symbol = symbol.upper()
+    if range_key in ("1D", "1W"):
+        return _get_intraday_bars(symbol, range_key)
+    return _get_daily_bars(symbol, range_key)
+
+
+def refresh_symbol_daily_bars(symbol: str) -> list[tuple[date, float, int]]:
+    """Wipe and re-fetch a ticker's 5Y split-adjusted daily bars (for post-split cache invalidation)."""
+    symbol = symbol.upper()
+    with _get_bucket_lock(symbol, "DAILY"):
+        with SessionLocal() as db:
+            db.query(models.DailyBar).filter(models.DailyBar.symbol == symbol).delete()
+            db.commit()
+        with _bars_cache_lock:
+            daily_hot_cache.pop(symbol, None)
+            daily_checked_cache.pop(symbol, None)
+
+        now_utc = datetime.now(timezone.utc)
+        start_day = now_utc.astimezone(NEW_YORK).date() - timedelta(days=DAILY_RANGE_DAYS["5Y"])
+        end_dt = now_utc - timedelta(minutes=16)
+        raw_bars, used_feed = _fetch_bars_from_alpaca(
+            symbol=symbol,
+            timeframe=TimeFrame.Day,
+            start=start_day,
+            end=end_dt,
+            limit=2000,
+            preferred_feed=DataFeed.SIP,
+        )
+        rows = _parse_alpaca_daily_bars(raw_bars)
+        _bulk_insert_daily_bars(symbol, rows)
+        with _bars_cache_lock:
+            daily_hot_cache[symbol] = {"rows": rows, "feed": used_feed}
+            daily_checked_cache[symbol] = True
+        return rows

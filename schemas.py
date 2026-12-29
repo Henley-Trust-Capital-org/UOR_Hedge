@@ -1,4 +1,5 @@
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -113,3 +114,23 @@ class StockSearchResult(BaseModel):
     symbol: str
     name: str
     exchange: str
+
+
+BarRange = Literal["1D", "1W", "1M", "1Y", "5Y"]
+
+
+class BarPoint(BaseModel):
+    time: int | str
+    close: float
+    volume: int
+
+
+class MarketBarsResponse(BaseModel):
+    symbol: str
+    range: BarRange
+    feed: str
+    cache_source: Literal["ram", "db", "alpaca"]
+    is_delayed: bool
+    is_stale: bool
+    volume_note: str
+    bars: list[BarPoint]

@@ -8,11 +8,22 @@ from dependencies import get_current_user
 from market_data import (
     get_bid_and_ask,
     get_company_names,
+    get_historical_bars,
     get_latest_price,
     get_tradable_stocks,
 )
 
 router = APIRouter(prefix="/market", tags=["Market Data"])
+
+
+@router.get("/bars/{symbol}", response_model=schemas.MarketBarsResponse)
+def get_market_bars(
+    symbol: Annotated[str, Path(pattern=r"^[A-Za-z.]{1,10}$", examples=["NVDA"])],
+    range: Annotated[schemas.BarRange, Query(description="Fixed timeframe: 1D, 1W, 1M, 1Y, or 5Y")] = "1D",
+    current_user: models.User = Depends(get_current_user),
+):
+    """Historical price + volume bars for the Trade page chart using hybrid RAM + DB caching."""
+    return get_historical_bars(symbol.upper(), range)
 
 
 @router.get("/quote/{symbol}", response_model=schemas.QuoteResponse)
