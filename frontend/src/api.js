@@ -1,11 +1,15 @@
 // Every request to the FastAPI backend goes through apiFetch, so the login token,
 // JSON handling and error messages are dealt with in one place.
 
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '/api'
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? '/api'
 const TOKEN_KEY = 'uor_hedge_token'
 
 // Fired when the backend rejects the saved token (e.g. it expired), so the app can log the user out
 export const AUTH_EXPIRED_EVENT = 'auth:expired'
+// Fired when a gateway 502/503/504 indicates Render is waking up or restarting mid-session
+export const BACKEND_SLEEP_EVENT = 'backend:sleep'
+// Fired once GET /health confirms the backend is awake
+export const BACKEND_AWAKE_EVENT = 'backend:awake'
 
 export function getToken() {
   return localStorage.getItem(TOKEN_KEY)
@@ -53,8 +57,10 @@ export async function apiFetch(path, { method = 'GET', body, form } = {}) {
 
   if (!response.ok) {
     if (response.status === 401 && token) {
-      clearToken() // the token expired or is invalid, so forget it
+      clearToken() // only an explicit 401 clears the saved token
       window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT))
+    } else if (response.status === 502 || response.status === 503 || response.status === 504) {
+      window.dispatchEvent(new Event(BACKEND_SLEEP_EVENT))
     }
     throw new ApiError(response.status, errorMessage(data, response.status))
   }
