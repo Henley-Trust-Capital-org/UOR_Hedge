@@ -43,3 +43,14 @@ const compactMoney = new Intl.NumberFormat('en-US', {
 export function formatMoneyCompact(value) {
   return compactMoney.format(value)
 }
+
+
+const compactNumber = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+})
+
+// "48.2M", "312.4K": compact counts for volume and trade count columns
+export function formatCompactNumber(value) {
+  return compactNumber.format(value)
+}

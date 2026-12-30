@@ -35,7 +35,7 @@ def block_real_alpaca(monkeypatch):
             raise AssertionError(f"Test called the real Alpaca API ({method_name}). Fake it, e.g. with use_market_prices().")
         return fail
 
-    for method_name in ("get_stock_latest_trade", "get_stock_latest_quote", "get_stock_bars"):
+    for method_name in ("get_stock_latest_trade", "get_stock_latest_quote", "get_stock_bars", "get_stock_snapshot"):
         monkeypatch.setattr(market_data.stock_data_client, method_name, refuse(method_name))
 
     monkeypatch.setattr(market_data.trading_client, "get_all_assets", refuse("get_all_assets"))
@@ -44,8 +44,11 @@ def block_real_alpaca(monkeypatch):
         market_data.corporate_actions_client, "get_corporate_actions", refuse("get_corporate_actions")
     )
     monkeypatch.setattr(market_data.news_client, "get_news", refuse("get_news"))
+    monkeypatch.setattr(market_data.screener_client, "get_most_actives", refuse("get_most_actives"))
+    monkeypatch.setattr(market_data.screener_client, "get_market_movers", refuse("get_market_movers"))
 
     # Caches live in memory between requests; start every test without them
     market_data.clear_stock_list_cache()
     market_data.clear_bars_caches()
     market_data.clear_news_caches()
+    market_data.clear_screener_caches()
