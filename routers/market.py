@@ -12,12 +12,24 @@ from market_data import (
     get_historical_bars,
     get_latest_price,
     get_market_news,
+    get_market_screener,
     get_top_held_symbols,
     get_tradable_stocks,
 )
 
 router = APIRouter(prefix="/market", tags=["Market Data"])
 _SYMBOL_RE = re.compile(r"^[A-Z.]{1,10}$")
+
+
+@router.get("/screener", response_model=schemas.MarketScreenerResponse)
+def list_market_screener(
+    view: Annotated[schemas.ScreenerView, Query(description="Screener view: actives, gainers, or losers")] = "actives",
+    by: Annotated[schemas.ScreenerActivesBy, Query(description="Ranking metric for actives: volume or trades")] = "volume",
+    top: Annotated[int, Query(ge=1, le=50)] = 25,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Most Active stocks and Top Market Movers (Gainers / Losers) from Alpaca with a shared 2-minute cache."""
+    return get_market_screener(view=view, by=by, top=top)
 
 
 @router.get("/news", response_model=schemas.MarketNewsResponse)

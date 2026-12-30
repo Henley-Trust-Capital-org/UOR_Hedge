@@ -184,3 +184,33 @@ class MarketNewsResponse(BaseModel):
     is_stale: bool
     fetched_at: str
     articles: list[NewsArticleResponse]
+
+
+
+ScreenerView = Literal["actives", "gainers", "losers"]
+ScreenerActivesBy = Literal["volume", "trades"]
+
+
+class ScreenerItemResponse(BaseModel):
+    rank: int
+    symbol: str
+    company_name: str | None = None
+    price: float | None = None
+    change: float | None = None
+    percent_change: float | None = None
+    prev_close: float | None = None
+    volume: int | None = None
+    trade_count: int | None = None
+    is_us_listed: bool
+    is_tradable: bool
+    is_low_price_or_warrant: bool = False
+
+
+class MarketScreenerResponse(BaseModel):
+    view: ScreenerView
+    by: ScreenerActivesBy | None = None
+    last_updated: str
+    cache_source: Literal["ram", "alpaca"]
+    is_stale: bool
+    session_note: str
+    items: list[ScreenerItemResponse]

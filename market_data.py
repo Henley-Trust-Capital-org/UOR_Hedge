@@ -11,16 +11,26 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from alpaca.common.exceptions import APIError
-from alpaca.data.enums import Adjustment, CorporateActionsType, DataFeed
+from alpaca.data.enums import (
+    Adjustment,
+    CorporateActionsType,
+    DataFeed,
+    MarketType,
+    MostActivesBy,
+)
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.data.historical.news import NewsClient
+from alpaca.data.historical.screener import ScreenerClient
 from alpaca.data.requests import (
     CorporateActionsRequest,
+    MarketMoversRequest,
+    MostActivesRequest,
     NewsRequest,
     StockBarsRequest,
     StockLatestQuoteRequest,
     StockLatestTradeRequest,
+    StockSnapshotRequest,
 )
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.trading.client import TradingClient
@@ -51,6 +61,7 @@ trading_client = TradingClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, paper=True, ra
 # Splits and dividends. raw_data=True for the same reason, and because alpaca-py's models drop each action's id
 corporate_actions_client = CorporateActionsClient(ALPACA_API_KEY, ALPACA_SECRET_KEY, raw_data=True)
 news_client = NewsClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
+screener_client = ScreenerClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
 
 def get_latest_price(symbol: str) -> float:
     """Returns the last traded price for one symbol, or raises a 400 if Alpaca can't price it."""
@@ -1218,3 +1229,294 @@ def get_market_news(
             "fetched_at": entry["fetched_at"],
             "articles": articles,
         }
+
+
+
+# ---------- Market screener (Most Active & Top Movers + shared 2-minute TTL cache) ----------
+
+SCREENER_SESSION_NOTE = "Resets at US market open; shows prior session movers before open."
+
+_screener_cache_lock = threading.RLock()
+screener_cache: TTLCache = TTLCache(maxsize=20, ttl=120)
+_screener_stale_cache: LRUCache = LRUCache(maxsize=20)
+
+_screener_inflight_guard = threading.Lock()
+_screener_inflight_locks: dict[tuple, threading.Lock] = {}
+
+
+def _get_screener_lock(cache_key: tuple) -> threading.Lock:
+    with _screener_inflight_guard:
+        lock = _screener_inflight_locks.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _screener_inflight_locks[cache_key] = lock
+        return lock
+
+
+def clear_screener_caches() -> None:
+    """Clear shared market screener caches (used by tests)."""
+    with _screener_cache_lock:
+        screener_cache.clear()
+        _screener_stale_cache.clear()
+
+
+def _to_float(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(value) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_low_price_or_warrant(symbol: str, price: float | None) -> bool:
+    if price is not None and price < 1.0:
+        return True
+    if symbol.endswith((".WS", ".WT")):
+        return True
+    if len(symbol) > 4 and symbol[-1] in ("W", "R", "U"):
+        return True
+    return False
+
+
+def _fetch_snapshots_best_effort(symbols: list[str]) -> dict:
+    """Fetch snapshots for a batch of symbols in ONE Alpaca call, falling back SIP -> IEX.
+
+    Returns {} on failure so screener lists degrade gracefully instead of failing.
+    """
+    unique_symbols = list(dict.fromkeys(sym for sym in symbols if sym))
+    if not unique_symbols:
+        return {}
+
+    preferred_feed = _parse_feed(ALPACA_DATA_FEED)
+    feeds_to_try = [preferred_feed]
+    if preferred_feed == DataFeed.SIP:
+        feeds_to_try.append(DataFeed.IEX)
+
+    for index, feed in enumerate(feeds_to_try):
+        try:
+            req = StockSnapshotRequest(symbol_or_symbols=unique_symbols, feed=feed)
+            result = stock_data_client.get_stock_snapshot(req)
+            return result if isinstance(result, dict) else {}
+        except APIError:
+            if index == len(feeds_to_try) - 1:
+                logger.warning("Snapshot enrichment failed for %d screener symbols", len(unique_symbols))
+                return {}
+        except RequestException:
+            logger.warning("Snapshot enrichment network error for %d screener symbols", len(unique_symbols))
+            return {}
+    return {}
+
+
+def _extract_snapshot_metrics(snapshot) -> dict:
+    if snapshot is None:
+        return {"price": None, "prev_close": None, "change": None, "percent_change": None, "volume": None, "trade_count": None}
+
+    latest_trade = _field(snapshot, "latest_trade")
+    daily_bar = _field(snapshot, "daily_bar")
+    prev_bar = _field(snapshot, "previous_daily_bar")
+
+    price = _to_float(_field(latest_trade, "price")) if latest_trade is not None else None
+    if price is None and daily_bar is not None:
+        price = _to_float(_field(daily_bar, "close"))
+    prev_close = _to_float(_field(prev_bar, "close")) if prev_bar is not None else None
+
+    change = None
+    percent_change = None
+    if price is not None and prev_close is not None and prev_close > 0:
+        change = round(price - prev_close, 4)
+        percent_change = round(((price - prev_close) / prev_close) * 100.0, 2)
+
+    return {
+        "price": round(price, 4) if price is not None else None,
+        "prev_close": round(prev_close, 4) if prev_close is not None else None,
+        "change": change,
+        "percent_change": percent_change,
+        "volume": _to_int(_field(daily_bar, "volume")) if daily_bar is not None else None,
+        "trade_count": _to_int(_field(daily_bar, "trade_count")) if daily_bar is not None else None,
+    }
+
+
+def _build_screener_item(
+    rank: int,
+    symbol: str,
+    *,
+    price: float | None,
+    change: float | None,
+    percent_change: float | None,
+    prev_close: float | None,
+    volume: int | None,
+    trade_count: int | None,
+    us_listed_set: frozenset[str],
+) -> dict:
+    sym = symbol.strip().upper()
+    is_us_listed = sym in us_listed_set
+    company_name = _company_names.get(sym) or None
+    return {
+        "rank": rank,
+        "symbol": sym,
+        "company_name": company_name,
+        "price": price,
+        "change": change,
+        "percent_change": percent_change,
+        "prev_close": prev_close,
+        "volume": volume,
+        "trade_count": trade_count,
+        "is_us_listed": is_us_listed,
+        "is_tradable": is_us_listed,
+        "is_low_price_or_warrant": _is_low_price_or_warrant(sym, price),
+    }
+
+
+def _format_screener_response(view: str, by: str | None, entry: dict, cache_source: str, is_stale: bool) -> dict:
+    items = entry["items"] if view == "actives" else entry[view]
+    return {
+        "view": view,
+        "by": by if view == "actives" else None,
+        "last_updated": entry["last_updated"],
+        "cache_source": cache_source,
+        "is_stale": is_stale,
+        "session_note": SCREENER_SESSION_NOTE,
+        "items": items,
+    }
+
+
+def get_market_screener(
+    view: str = "actives",
+    by: str = "volume",
+    top: int = 25,
+) -> dict:
+    """Fetch Most Active or Top Movers (Gainers/Losers) from Alpaca with a shared 2-minute TTL cache."""
+    clamped_top = max(1, min(int(top), 50))
+    if view == "actives":
+        cache_key: tuple = ("actives", by, clamped_top)
+    else:
+        cache_key = ("movers", clamped_top)
+
+    with _screener_cache_lock:
+        cached = screener_cache.get(cache_key)
+    if cached is not None:
+        return _format_screener_response(view, by, cached, "ram", False)
+
+    with _get_screener_lock(cache_key):
+        with _screener_cache_lock:
+            cached = screener_cache.get(cache_key)
+        if cached is not None:
+            return _format_screener_response(view, by, cached, "ram", False)
+
+        try:
+            if view == "actives":
+                by_enum = MostActivesBy.TRADES if by == "trades" else MostActivesBy.VOLUME
+                raw_resp = screener_client.get_most_actives(
+                    MostActivesRequest(by=by_enum, top=clamped_top)
+                )
+            else:
+                raw_resp = screener_client.get_market_movers(
+                    MarketMoversRequest(top=clamped_top, market_type=MarketType.STOCKS)
+                )
+        except APIError as err:
+            if getattr(err, "status_code", None) == 403:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Alpaca Market Screener is not available on the current market data subscription plan.",
+                ) from err
+            with _screener_cache_lock:
+                stale = _screener_stale_cache.get(cache_key)
+            if stale is not None:
+                return _format_screener_response(view, by, stale, "ram", True)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch market screener data from the market data provider. Try again shortly.",
+            ) from err
+        except RequestException as err:
+            with _screener_cache_lock:
+                stale = _screener_stale_cache.get(cache_key)
+            if stale is not None:
+                return _format_screener_response(view, by, stale, "ram", True)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch market screener data from the market data provider. Try again shortly.",
+            ) from err
+
+        last_updated = _format_iso_utc(_field(raw_resp, "last_updated"))
+        us_listed_set = get_us_listed_symbols()
+
+        if view == "actives":
+            raw_actives = list(_field(raw_resp, "most_actives") or [])
+            symbols = [str(_field(row, "symbol", "")).strip().upper() for row in raw_actives if _field(row, "symbol")]
+            snapshots = _fetch_snapshots_best_effort(symbols)
+            items = []
+            for rank, row in enumerate(raw_actives, start=1):
+                sym = str(_field(row, "symbol", "")).strip().upper()
+                if not sym:
+                    continue
+                metrics = _extract_snapshot_metrics(snapshots.get(sym))
+                items.append(
+                    _build_screener_item(
+                        rank,
+                        sym,
+                        price=metrics["price"],
+                        change=metrics["change"],
+                        percent_change=metrics["percent_change"],
+                        prev_close=metrics["prev_close"],
+                        volume=_to_int(_field(row, "volume")),
+                        trade_count=_to_int(_field(row, "trade_count")),
+                        us_listed_set=us_listed_set,
+                    )
+                )
+            entry = {"items": items, "last_updated": last_updated}
+        else:
+            raw_gainers = list(_field(raw_resp, "gainers") or [])
+            raw_losers = list(_field(raw_resp, "losers") or [])
+            all_symbols = [
+                str(_field(row, "symbol", "")).strip().upper()
+                for row in raw_gainers + raw_losers
+                if _field(row, "symbol")
+            ]
+            snapshots = _fetch_snapshots_best_effort(all_symbols)
+
+            def _normalize_movers(raw_rows: list) -> list[dict]:
+                normalized = []
+                for rank, row in enumerate(raw_rows, start=1):
+                    sym = str(_field(row, "symbol", "")).strip().upper()
+                    if not sym:
+                        continue
+                    metrics = _extract_snapshot_metrics(snapshots.get(sym))
+                    price = _to_float(_field(row, "price"))
+                    change = _to_float(_field(row, "change"))
+                    pct = _to_float(_field(row, "percent_change"))
+                    normalized.append(
+                        _build_screener_item(
+                            rank,
+                            sym,
+                            price=round(price, 4) if price is not None else metrics["price"],
+                            change=round(change, 4) if change is not None else metrics["change"],
+                            percent_change=round(pct, 2) if pct is not None else metrics["percent_change"],
+                            prev_close=metrics["prev_close"],
+                            volume=metrics["volume"],
+                            trade_count=metrics["trade_count"],
+                            us_listed_set=us_listed_set,
+                        )
+                    )
+                return normalized
+
+            entry = {
+                "gainers": _normalize_movers(raw_gainers),
+                "losers": _normalize_movers(raw_losers),
+                "last_updated": last_updated,
+            }
+
+        with _screener_cache_lock:
+            screener_cache[cache_key] = entry
+            _screener_stale_cache[cache_key] = entry
+
+        return _format_screener_response(view, by, entry, "alpaca", False)

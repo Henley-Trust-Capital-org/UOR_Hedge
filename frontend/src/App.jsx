@@ -8,6 +8,7 @@ import PlaceholderPage from './pages/PlaceholderPage.jsx'
 import RegisterPage from './pages/RegisterPage.jsx'
 import DashboardPage from './pages/DashboardPage.jsx'
 import TradePage from './pages/TradePage.jsx'
+import ScreenerPage from './pages/ScreenerPage.jsx'
 import NewsPage from './pages/NewsPage.jsx'
 import LeaderboardPage from './pages/LeaderboardPage.jsx'
 
@@ -17,6 +18,7 @@ const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage.jsx'))
 const PAGES = [
   { path: '/', title: 'Dashboard', element: <DashboardPage /> },
   { path: '/trade', title: 'Trade', element: <TradePage /> },
+  { path: '/screener', title: 'Screener', element: <ScreenerPage /> },
   { path: '/news', title: 'News', element: <NewsPage /> },
   { path: '/leaderboard', title: 'Leaderboard', element: <LeaderboardPage /> },
   {
