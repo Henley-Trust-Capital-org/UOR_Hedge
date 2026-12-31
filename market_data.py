@@ -28,7 +28,6 @@ from alpaca.data.requests import (
     MostActivesRequest,
     NewsRequest,
     StockBarsRequest,
-    StockLatestQuoteRequest,
     StockLatestTradeRequest,
     StockSnapshotRequest,
 )
@@ -46,6 +45,12 @@ import models
 from config import ALPACA_API_KEY, ALPACA_DATA_FEED, ALPACA_SECRET_KEY
 from database import SessionLocal
 from money import to_decimal
+from pricing_engine import (
+    TIER_1_SYMBOLS,
+    PricedEquityQuote,
+    classify_liquidity_tier,
+    compute_equity_quote,
+)
 
 if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
     raise ValueError(
@@ -64,9 +69,9 @@ news_client = NewsClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
 screener_client = ScreenerClient(ALPACA_API_KEY, ALPACA_SECRET_KEY)
 
 def get_latest_price(symbol: str) -> float:
-    """Returns the last traded price for one symbol, or raises a 400 if Alpaca can't price it."""
+    """Returns the last real-time IEX traded price for one symbol, or raises a 400 if Alpaca can't price it."""
     try:
-        request_params = StockLatestTradeRequest(symbol_or_symbols=symbol)
+        request_params = StockLatestTradeRequest(symbol_or_symbols=symbol, feed=DataFeed.IEX)
         latest_trade = stock_data_client.get_stock_latest_trade(request_params)
         trade = latest_trade[symbol]
         price = float(trade.price)
@@ -80,11 +85,11 @@ def get_latest_price(symbol: str) -> float:
 
 
 def get_latest_prices(symbols: list[str]) -> dict[str, float]:
-    """Returns {symbol: last traded price} for many symbols using ONE Alpaca request."""
+    """Returns {symbol: last real-time IEX traded price} for many symbols using ONE Alpaca request."""
     if not symbols:
         return {}
     try:
-        request_params = StockLatestTradeRequest(symbol_or_symbols=symbols)
+        request_params = StockLatestTradeRequest(symbol_or_symbols=symbols, feed=DataFeed.IEX)
         latest_trades = stock_data_client.get_stock_latest_trade(request_params)
         prices = {}
         for symbol in symbols:
@@ -99,38 +104,157 @@ def get_latest_prices(symbols: list[str]) -> dict[str, float]:
             detail="Could not fetch live prices from the market data provider. Try again shortly."
         ) from err
 
-    
 
-def _get_latest_quote(symbol: str):
-    """Fetches the current quote (bid and ask) for one symbol, or raises a 400 if Alpaca can't quote it."""
-    try:
-        request_params = StockLatestQuoteRequest(symbol_or_symbols=symbol)
-        return stock_data_client.get_stock_latest_quote(request_params)[symbol]
-    except (APIError, KeyError) as err:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Failed to fetch a live quote for '{symbol}'. Verify ticker symbol."
-        ) from err
+# ---------- Live IEX equity quote + execution pricing (shared 10s TTL cache + coalescing) ----------
+
+EQUITY_QUOTE_TTL_SECONDS = 10
+_quote_cache_lock = threading.RLock()
+equity_quote_cache: TTLCache = TTLCache(maxsize=200, ttl=EQUITY_QUOTE_TTL_SECONDS)
+_adv_dollar_volume_cache: TTLCache = TTLCache(maxsize=500, ttl=3600)
 
 
-def _require_live_price(price: float, side: str, symbol: str) -> float:
-    """Rejects a missing quote side (Alpaca reports 0 when nobody is bidding/asking, e.g. outside market hours)."""
-    if price <= 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"No live {side} price for '{symbol}' right now. The market may be closed; try again during trading hours."
+def _quote_now_utc() -> datetime:
+    """Current UTC clock for live quote freshness and market-hours checks."""
+    return datetime.now(timezone.utc)
+
+
+def clear_quote_caches() -> None:
+    """Clear live equity quote and cached ADV tier caches (used by tests)."""
+    with _quote_cache_lock:
+        equity_quote_cache.clear()
+        _adv_dollar_volume_cache.clear()
+
+
+def _bar_dollar_volume(bar) -> Decimal | None:
+    if bar is None:
+        return None
+    close_val = _to_float(_field(bar, "close"))
+    vol_val = _to_int(_field(bar, "volume"))
+    if close_val is None or vol_val is None or close_val <= 0 or vol_val <= 0:
+        return None
+    return to_decimal(close_val) * Decimal(vol_val)
+
+
+def _lookup_cached_adv_dollar_volume(symbol: str) -> Decimal | None:
+    """Estimate 20-day average daily dollar volume from RAM/DB DailyBar caches with zero Alpaca API calls."""
+    if symbol in TIER_1_SYMBOLS:
+        return None
+
+    with _bars_cache_lock:
+        hot = daily_hot_cache.get(symbol)
+    if hot is not None and hot.get("rows"):
+        recent = hot["rows"][-20:]
+        total = sum(
+            (to_decimal(close_val) * Decimal(vol_val) for _, close_val, vol_val in recent if close_val > 0 and vol_val > 0),
+            Decimal("0"),
         )
-    return price
+        return (total / Decimal(len(recent))) if total > 0 else None
+
+    with _quote_cache_lock:
+        if symbol in _adv_dollar_volume_cache:
+            cached_adv = _adv_dollar_volume_cache[symbol]
+            return cached_adv if cached_adv > 0 else None
+
+    with SessionLocal() as db:
+        rows = (
+            db.query(models.DailyBar.close, models.DailyBar.volume)
+            .filter(models.DailyBar.symbol == symbol)
+            .order_by(models.DailyBar.bar_date.desc())
+            .limit(20)
+            .all()
+        )
+
+    if not rows:
+        with _quote_cache_lock:
+            _adv_dollar_volume_cache[symbol] = Decimal("0")
+        return None
+
+    valid_dvs = [
+        Decimal(str(close_val)) * Decimal(int(vol_val))
+        for close_val, vol_val in rows
+        if close_val is not None and vol_val is not None and float(close_val) > 0 and int(vol_val) > 0
+    ]
+    adv = (sum(valid_dvs, Decimal("0")) / Decimal(len(valid_dvs))) if valid_dvs else Decimal("0")
+    with _quote_cache_lock:
+        _adv_dollar_volume_cache[symbol] = adv
+    return adv if adv > 0 else None
 
 
-def get_latest_bid_price(symbol: str) -> float:
-    """Highest price a buyer is offering right now: what a market SELL order would receive."""
-    return _require_live_price(float(_get_latest_quote(symbol).bid_price), "bid", symbol)
+def get_priced_equity_quote(symbol: str) -> PricedEquityQuote:
+    """Single IEX-only pricing path shared by GET /market/quote/{symbol} and POST /trade/buy|sell.
 
+    Fetches a real-time IEX snapshot (never falling back to 15-minute delayed SIP), classifies liquidity
+    tier without extra Alpaca calls, and applies deterministic spread clamping via pricing_engine.
+    """
+    sym = symbol.strip().upper()
+    with _quote_cache_lock:
+        cached = equity_quote_cache.get(sym)
+    if cached is not None:
+        return cached
 
-def get_latest_ask_price(symbol: str) -> float:
-    """Lowest price a seller is accepting right now: what a market BUY order would pay."""
-    return _require_live_price(float(_get_latest_quote(symbol).ask_price), "ask", symbol)
+    with _get_bucket_lock(sym, "QUOTE"):
+        with _quote_cache_lock:
+            cached = equity_quote_cache.get(sym)
+        if cached is not None:
+            return cached
+
+        try:
+            req = StockSnapshotRequest(symbol_or_symbols=sym, feed=DataFeed.IEX)
+            snapshots = stock_data_client.get_stock_snapshot(req)
+            snapshot = snapshots[sym] if isinstance(snapshots, dict) else getattr(snapshots, sym, None)
+            if snapshot is None:
+                raise KeyError(sym)
+        except (APIError, KeyError) as err:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Failed to fetch market price for '{sym}'. Verify ticker symbol.",
+            ) from err
+        except RequestException as err:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch live quote from the market data provider. Try again shortly.",
+            ) from err
+
+        quote_obj = _field(snapshot, "latest_quote")
+        trade_obj = _field(snapshot, "latest_trade")
+        daily_bar = _field(snapshot, "daily_bar")
+        prev_bar = _field(snapshot, "previous_daily_bar")
+
+        raw_bid = _field(quote_obj, "bid_price") if quote_obj is not None else None
+        raw_ask = _field(quote_obj, "ask_price") if quote_obj is not None else None
+        quote_ts = _field(quote_obj, "timestamp") if quote_obj is not None else None
+
+        trade_price = _field(trade_obj, "price") if trade_obj is not None else None
+        trade_ts = _field(trade_obj, "timestamp") if trade_obj is not None else None
+
+        trade_float = _to_float(trade_price)
+        if trade_float is not None and trade_float > 0:
+            _remember_latest_trade(sym, trade_float, trade_ts if isinstance(trade_ts, datetime) else None)
+
+        cached_adv = _lookup_cached_adv_dollar_volume(sym)
+        prev_dv = _bar_dollar_volume(prev_bar)
+        curr_dv = _bar_dollar_volume(daily_bar)
+        effective_adv = cached_adv if cached_adv is not None else prev_dv
+
+        tier = classify_liquidity_tier(
+            sym,
+            avg_daily_dollar_volume=effective_adv,
+            current_day_dollar_volume=curr_dv,
+        )
+        priced = compute_equity_quote(
+            symbol=sym,
+            raw_bid=raw_bid,
+            raw_ask=raw_ask,
+            latest_trade=trade_price,
+            quote_ts=quote_ts if isinstance(quote_ts, datetime) else None,
+            trade_ts=trade_ts if isinstance(trade_ts, datetime) else None,
+            liquidity_tier=tier,
+            now_utc=_quote_now_utc(),
+            feed=DataFeed.IEX.value,
+        )
+        with _quote_cache_lock:
+            equity_quote_cache[sym] = priced
+        return priced
 
 
 def get_daily_closes(symbols: list[str], lookback_days: int = 365) -> dict[str, list[float]]:
@@ -162,13 +286,6 @@ def get_daily_closes(symbols: list[str], lookback_days: int = 365) -> dict[str, 
 
     shared_dates = sorted(set.intersection(*(set(dates) for dates in closes_by_date.values())))
     return {symbol: [closes_by_date[symbol][date] for date in shared_dates] for symbol in symbols}
-
-
-def get_bid_and_ask(symbol: str) -> tuple[float | None, float | None]:
-    """Current bid and ask for one symbol. A side is None when nobody is bidding/asking (e.g. market closed)."""
-    quote = _get_latest_quote(symbol)
-    bid, ask = float(quote.bid_price), float(quote.ask_price)
-    return (bid if bid > 0 else None, ask if ask > 0 else None)
 
 
 # ---------- Stock list (for search) ----------
@@ -815,6 +932,8 @@ def refresh_symbol_daily_bars(symbol: str) -> list[tuple[date, float, int]]:
         with _bars_cache_lock:
             daily_hot_cache.pop(symbol, None)
             daily_checked_cache.pop(symbol, None)
+        with _quote_cache_lock:
+            _adv_dollar_volume_cache.pop(symbol, None)
 
         now_utc = datetime.now(timezone.utc)
         start_day = now_utc.astimezone(NEW_YORK).date() - timedelta(days=DAILY_RANGE_DAYS["5Y"])

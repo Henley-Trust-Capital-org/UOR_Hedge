@@ -129,11 +129,23 @@ class MonteCarloResponse(BaseModel):
 
 class QuoteResponse(BaseModel):
     symbol: str
-    name: str
-    last_trade_price: float
-    bid_price: float | None   # what you'd get if you sold now (None = no live bid, e.g. market closed)
-    ask_price: float | None   # what you'd pay if you bought now (None = no live ask)
-    spread: float | None      # ask − bid: the hidden cost of buying and immediately selling
+    name: str = ""
+    bid: float | None
+    ask: float | None
+    last_price: float | None
+    spread: float | None
+    spread_bps: float | None
+    pricing_mode: Literal["live_iex", "synthetic_clamped", "unfillable"]
+    liquidity_tier: Literal[1, 2, 3]
+    raw_iex_bid: float | None
+    raw_iex_ask: float | None
+    is_fillable: bool
+    unfillable_reason: str | None = None
+    feed: Literal["iex"] = "iex"
+    # Backward-compatible field names preserved for existing callers
+    last_trade_price: float | None
+    bid_price: float | None
+    ask_price: float | None
 
 
 class StockSearchResult(BaseModel):

@@ -7,12 +7,11 @@ import models
 import schemas
 from dependencies import get_current_user, get_current_user_id
 from market_data import (
-    get_bid_and_ask,
     get_company_names,
     get_historical_bars,
-    get_latest_price,
     get_market_news,
     get_market_screener,
+    get_priced_equity_quote,
     get_top_held_symbols,
     get_tradable_stocks,
 )
@@ -68,18 +67,37 @@ def get_quote(
     symbol: Annotated[str, Path(pattern=r"^[A-Za-z.]{1,10}$", examples=["AAPL"])],
     current_user: models.User = Depends(get_current_user)
 ):
-    """Live prices for one stock, so a member can see what they'd pay or receive before trading."""
+    """Live IEX quote (with deterministic spread clamping when wide) matching simulated order execution 1:1."""
     symbol = symbol.upper()
-    last_trade_price = get_latest_price(symbol)
-    bid_price, ask_price = get_bid_and_ask(symbol)
+    priced = get_priced_equity_quote(symbol)
     name = get_company_names([symbol])[symbol]
+
+    bid = float(priced.bid) if priced.bid is not None else None
+    ask = float(priced.ask) if priced.ask is not None else None
+    last_price = float(priced.last_price) if priced.last_price is not None else None
+    spread = float(priced.spread) if priced.spread is not None else None
+    spread_bps = float(priced.spread_bps) if priced.spread_bps is not None else None
+    raw_iex_bid = float(priced.raw_iex_bid) if priced.raw_iex_bid is not None else None
+    raw_iex_ask = float(priced.raw_iex_ask) if priced.raw_iex_ask is not None else None
+
     return {
-        "symbol": symbol,
+        "symbol": priced.symbol,
         "name": name,
-        "last_trade_price": round(last_trade_price, 2),
-        "bid_price": round(bid_price, 2) if bid_price is not None else None,
-        "ask_price": round(ask_price, 2) if ask_price is not None else None,
-        "spread": round(ask_price - bid_price, 2) if bid_price is not None and ask_price is not None else None,
+        "bid": bid,
+        "ask": ask,
+        "last_price": last_price,
+        "spread": spread,
+        "spread_bps": spread_bps,
+        "pricing_mode": priced.pricing_mode,
+        "liquidity_tier": priced.liquidity_tier,
+        "raw_iex_bid": raw_iex_bid,
+        "raw_iex_ask": raw_iex_ask,
+        "is_fillable": priced.is_fillable,
+        "unfillable_reason": priced.unfillable_reason,
+        "feed": priced.feed,
+        "last_trade_price": last_price,
+        "bid_price": bid,
+        "ask_price": ask,
     }
 
 

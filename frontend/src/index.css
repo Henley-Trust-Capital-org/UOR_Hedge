@@ -614,6 +614,18 @@ button:disabled {
   margin: 0;
 }
 
+.quote-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.quote-meta {
+  margin: 12px 0 0;
+  font-size: 0.82rem;
+}
+
 /* The quote card has room for the whole name, wrapped onto a second line if needed */
 .quote-header .company-name {
   max-width: none;
@@ -2683,5 +2695,387 @@ select {
   .ratings-legend .hold,
   .ratings-existing-note {
     color: #e3b341;
+  }
+}
+/* ---------- Institutional Backend Cold-Start Screen ---------- */
+
+.wake-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 20px 76px;
+  background-color: #0b2545;
+  color: #e8f1fa;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity 280ms ease-out;
+}
+
+.wake-screen.is-exiting {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.wake-grid-backdrop {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgba(232, 241, 250, 0.036) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(232, 241, 250, 0.036) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center center;
+  mask-image: radial-gradient(circle at 50% 46%, rgba(0, 0, 0, 0.9) 0%, transparent 74%);
+  -webkit-mask-image: radial-gradient(circle at 50% 46%, rgba(0, 0, 0, 0.9) 0%, transparent 74%);
+  pointer-events: none;
+}
+
+.wake-glow-backdrop {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 44%, rgba(30, 75, 122, 0.44) 0%, rgba(11, 37, 69, 0) 64%);
+  pointer-events: none;
+}
+
+.wake-center {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  max-width: 460px;
+  text-align: center;
+}
+
+.wake-emblem-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.wake-emblem {
+  display: block;
+  animation: wake-emblem-breathe 3.4s ease-in-out infinite;
+  will-change: opacity;
+}
+
+.wake-bar {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  will-change: transform, opacity;
+  animation: wake-bar-rise 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.wake-bar-1 {
+  animation-delay: 0ms;
+}
+
+.wake-bar-2 {
+  animation-delay: 160ms;
+}
+
+.wake-bar-3 {
+  animation-delay: 320ms;
+}
+
+.wake-details {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  margin-top: 20px;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 220ms ease-out, transform 220ms ease-out;
+}
+
+.wake-details.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.wake-wordmark {
+  font-size: 0.84rem;
+  font-weight: 600;
+  letter-spacing: 0.24em;
+  color: #f1f5f9;
+  margin-right: -0.24em; /* optically center uppercase letter-spacing */
+}
+
+.wake-curve {
+  width: 240px;
+  max-width: 78vw;
+  height: 36px;
+  margin-top: 12px;
+}
+
+.wake-curve-path {
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  will-change: stroke-dashoffset, opacity;
+  animation: wake-curve-draw 3.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.wake-track {
+  position: relative;
+  width: 240px;
+  max-width: 78vw;
+  height: 2px;
+  margin-top: 10px;
+  border-radius: 999px;
+  background: rgba(232, 241, 250, 0.14);
+  overflow: hidden;
+}
+
+.wake-track-shimmer {
+  width: 44%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    rgba(96, 165, 250, 0) 0%,
+    rgba(147, 197, 253, 0.88) 50%,
+    rgba(232, 241, 250, 0) 100%
+  );
+  will-change: transform;
+  animation: wake-shimmer-glide 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.wake-status-area {
+  margin-top: 18px;
+  min-height: 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}
+
+.wake-status-row {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 420px;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: rgba(232, 241, 250, 0.82);
+}
+
+.wake-status-text {
+  animation: wake-copy-fade 280ms ease-out;
+}
+
+.wake-elapsed {
+  display: inline-block;
+  min-width: 3ch;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: rgba(191, 217, 245, 0.86);
+  background: rgba(232, 241, 250, 0.08);
+  border: 1px solid rgba(232, 241, 250, 0.12);
+}
+
+.wake-retry-block {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  animation: wake-copy-fade 260ms ease-out;
+}
+
+.wake-retry-button {
+  padding: 9px 20px;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #0b2545;
+  background: #e8f1fa;
+  border: 1px solid rgba(232, 241, 250, 0.9);
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 160ms ease, transform 120ms ease;
+}
+
+.wake-retry-button:hover {
+  background: #ffffff;
+}
+
+.wake-retry-button:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+
+.wake-retry-note {
+  margin: 0;
+  font-size: 0.78rem;
+  color: rgba(203, 213, 225, 0.64);
+}
+
+.wake-footer {
+  position: absolute;
+  bottom: 22px;
+  left: 16px;
+  right: 16px;
+  z-index: 1;
+  text-align: center;
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  line-height: 1.6;
+  color: rgba(203, 213, 225, 0.52);
+  opacity: 0;
+  transition: opacity 220ms ease-out;
+}
+
+.wake-footer.is-visible {
+  opacity: 1;
+}
+
+/* Timeout state cleanly stops active looping motion */
+.wake-screen.is-timeout .wake-emblem,
+.wake-screen.is-timeout .wake-bar {
+  animation: none;
+}
+
+.wake-screen.is-timeout .wake-curve-path {
+  animation: none;
+  stroke-dashoffset: 0;
+  opacity: 0.38;
+}
+
+.wake-screen.is-timeout .wake-track-shimmer {
+  animation: none;
+  opacity: 0;
+}
+
+@keyframes wake-emblem-breathe {
+  0%, 100% {
+    opacity: 0.86;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes wake-bar-rise {
+  0%, 100% {
+    transform: scaleY(0.84);
+    opacity: 0.72;
+  }
+  45% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes wake-curve-draw {
+  0% {
+    stroke-dashoffset: 100;
+    opacity: 0.15;
+  }
+  14% {
+    opacity: 0.78;
+  }
+  62% {
+    stroke-dashoffset: 0;
+    opacity: 0.78;
+  }
+  86% {
+    stroke-dashoffset: 0;
+    opacity: 0.2;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+}
+
+@keyframes wake-shimmer-glide {
+  0% {
+    transform: translate3d(-115%, 0, 0);
+  }
+  100% {
+    transform: translate3d(245%, 0, 0);
+  }
+}
+
+@keyframes wake-copy-fade {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wake-screen,
+  .wake-details,
+  .wake-footer {
+    transition: opacity 200ms ease-out;
+    transform: none;
+  }
+
+  .wake-emblem,
+  .wake-bar,
+  .wake-status-text,
+  .wake-retry-block {
+    animation: none;
+  }
+
+  .wake-curve-path {
+    animation: none;
+    stroke-dashoffset: 0;
+    opacity: 0.55;
+  }
+
+  .wake-track-shimmer {
+    animation: wake-reduced-pulse 2.6s ease-in-out infinite;
+    width: 100%;
+    transform: none;
+    background: rgba(147, 197, 253, 0.36);
+  }
+}
+
+@keyframes wake-reduced-pulse {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@media (max-width: 480px) {
+  .wake-screen {
+    padding: 24px 18px 80px;
+  }
+
+  .wake-wordmark {
+    font-size: 0.78rem;
+    letter-spacing: 0.2em;
+    margin-right: -0.2em;
+  }
+
+  .wake-status-row {
+    font-size: 0.84rem;
+  }
+
+  .wake-footer {
+    bottom: 18px;
+    font-size: 0.63rem;
+    letter-spacing: 0.1em;
   }
 }

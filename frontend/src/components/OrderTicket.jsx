@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { apiFetch } from '../api.js'
-import { formatMoney, formatShares } from '../format.js'
+import { formatMoney, formatQuotePrice, formatShares } from '../format.js'
 
 // Buy/sell form for one stock, with a review step before any money moves
 export default function OrderTicket({ quote, cash, sharesOwned, onTraded }) {
@@ -12,15 +12,20 @@ export default function OrderTicket({ quote, cash, sharesOwned, onTraded }) {
   const [result, setResult] = useState(null)
 
   const symbol = quote.symbol
-  const price = side === 'buy' ? quote.ask_price : quote.bid_price
+  const ask = quote.ask ?? quote.ask_price ?? null
+  const bid = quote.bid ?? quote.bid_price ?? null
+  const price = side === 'buy' ? ask : bid
+  const isFillable = quote.is_fillable ?? (price !== null)
   const quantity = Number(quantityText)
   const validQuantity = quantityText !== '' && Number.isFinite(quantity) && quantity > 0
-  const estimate = validQuantity && price !== null ? quantity * price : null
+  const estimate = validQuantity && isFillable && price !== null ? quantity * price : null
 
   // Problems we can spot before sending the order (the backend checks these again)
   let problem = ''
-  if (price === null) {
-    problem = `No live ${side === 'buy' ? 'ask' : 'bid'} price right now, so orders can't be placed.`
+  if (!isFillable || price === null) {
+    problem =
+      quote.unfillable_reason ||
+      `No live ${side === 'buy' ? 'ask' : 'bid'} price right now, so orders can't be placed.`
   } else if (quantityText !== '' && !validQuantity) {
     problem = 'Enter a quantity greater than 0.'
   } else if (side === 'buy' && estimate !== null && estimate > cash) {
@@ -97,8 +102,18 @@ export default function OrderTicket({ quote, cash, sharesOwned, onTraded }) {
       <dl className="order-summary">
         <div>
           <dt>{side === 'buy' ? 'Price (ask)' : 'Price (bid)'}</dt>
-          <dd>{price !== null ? formatMoney(price) : '—'}</dd>
+          <dd>{isFillable && price !== null ? formatQuotePrice(price) : '—'}</dd>
         </div>
+        {isFillable && quote.pricing_mode && (
+          <div>
+            <dt>Execution pricing</dt>
+            <dd>
+              {quote.pricing_mode === 'synthetic_clamped'
+                ? `IEX Clamped (Tier ${quote.liquidity_tier})`
+                : 'IEX Live'}
+            </dd>
+          </div>
+        )}
         <div>
           <dt>{side === 'buy' ? 'Estimated cost' : 'Estimated proceeds'}</dt>
           <dd>{estimate !== null ? formatMoney(estimate) : '—'}</dd>
@@ -130,8 +145,8 @@ export default function OrderTicket({ quote, cash, sharesOwned, onTraded }) {
             for about {formatMoney(estimate)}.
           </p>
           <p className="muted">
-            The final price is the live {side === 'buy' ? 'ask' : 'bid'} when your order is placed, so it can differ
-            slightly from this estimate.
+            The final fill uses the same real-time IEX pricing engine ({side === 'buy' ? 'ask' : 'bid'}) on the server
+            when your order is confirmed.
           </p>
           <div className="review-actions">
             <button type="button" className="secondary-button" onClick={() => setReviewing(false)} disabled={submitting}>
@@ -147,7 +162,7 @@ export default function OrderTicket({ quote, cash, sharesOwned, onTraded }) {
       {result && (
         <p className="success" role="status">
           {result.side === 'buy' ? 'Bought' : 'Sold'} {formatShares(result.quantity)} {result.symbol} at{' '}
-          {formatMoney(result.price_per_share)} for {formatMoney(result.total_cost)}. Cash now{' '}
+          {formatQuotePrice(result.price_per_share)} for {formatMoney(result.total_cost)}. Cash now{' '}
           {formatMoney(result.remaining_cash)}.
         </p>
       )}
