@@ -1,3 +1,11 @@
+"""Simulated order execution against Henley Trust Capital's internal SQLAlchemy ledger.
+
+Execution architecture note:
+Orders settle directly in our local/Postgres simulated ledger (models.User, models.Portfolio,
+models.Transaction) rather than routing to Alpaca's Paper Trading API. Both GET /market/quote/{symbol}
+and POST /trade/buy|sell share market_data.get_priced_equity_quote(symbol) server-side, guaranteeing
+1:1 display-vs-execution parity without trusting any price from the client browser.
+"""
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -7,8 +15,8 @@ import models
 import schemas
 from database import get_db
 from dependencies import get_current_user
-from market_data import get_latest_ask_price, get_latest_bid_price
-from money import round_money, round_shares, to_decimal
+from market_data import get_priced_equity_quote
+from money import round_money, round_shares
 
 router = APIRouter(prefix="/trade", tags=["Trading"])
 
@@ -23,8 +31,14 @@ def buy_stock(
     symbol = trade_data.symbol.upper()
     qty = trade_data.quantity  # already an exact Decimal
 
-    # 1. Fetch the live ask from Alpaca (raises a 400 if there isn't one) and work out the cost to the cent
-    price_per_share = to_decimal(get_latest_ask_price(symbol))
+    # 1. Compute fill price server-side through the shared IEX pricing engine (never trust client input)
+    priced = get_priced_equity_quote(symbol)
+    if not priced.is_fillable or priced.ask is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=priced.unfillable_reason or f"No fillable ask price for '{symbol}' right now.",
+        )
+    price_per_share = priced.ask
     total_cost = round_money(price_per_share * qty)
 
     # 2. Check if user has sufficient cash
@@ -104,8 +118,14 @@ def sell_stock(
             detail=f"Insufficient shares to sell. You have {owned.normalize():f} shares of {symbol}."  # "2", not "2.000000"
         )
 
-    # 2. Fetch the live bid from Alpaca (raises a 400 if there isn't one) and work out the proceeds to the cent
-    price_per_share = to_decimal(get_latest_bid_price(symbol))
+    # 2. Compute fill price server-side through the shared IEX pricing engine (never trust client input)
+    priced = get_priced_equity_quote(symbol)
+    if not priced.is_fillable or priced.bid is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=priced.unfillable_reason or f"No fillable bid price for '{symbol}' right now.",
+        )
+    price_per_share = priced.bid
     total_proceeds = round_money(price_per_share * qty)
 
     # 3. Deduct shares from portfolio (exact, so selling everything really reaches 0)

@@ -614,6 +614,18 @@ button:disabled {
   margin: 0;
 }
 
+.quote-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.quote-meta {
+  margin: 12px 0 0;
+  font-size: 0.82rem;
+}
+
 /* The quote card has room for the whole name, wrapped onto a second line if needed */
 .quote-header .company-name {
   max-width: none;
