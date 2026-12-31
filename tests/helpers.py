@@ -45,14 +45,32 @@ def fake_quotes(prices):
     return lambda req: {symbol: SimpleNamespace(bid_price=price, ask_price=price) for symbol, price in prices.items()}
 
 
+def fake_snapshots(prices):
+    """Fake live IEX snapshot response where latest_trade = bid = ask = the given price."""
+    def respond(req):
+        now = market_data._quote_now_utc()
+        return {
+            symbol: SimpleNamespace(
+                latest_trade=SimpleNamespace(price=price, timestamp=now),
+                latest_quote=SimpleNamespace(bid_price=price, ask_price=price, timestamp=now),
+                daily_bar=None,
+                previous_daily_bar=None,
+            )
+            for symbol, price in prices.items()
+        }
+    return respond
+
+
 def _no_historical_bars(request):
     raise APIError('{"message": "no historical bars faked"}')
 
 
 def use_market_prices(monkeypatch, prices):
-    """Fakes every live-price call to Alpaca (last trade, bid and ask) with the same prices."""
+    """Fakes every live-price call to Alpaca (snapshot, last trade, bid and ask) with the same prices."""
+    market_data.clear_quote_caches()
     monkeypatch.setattr(market_data.stock_data_client, "get_stock_latest_trade", fake_prices(prices))
     monkeypatch.setattr(market_data.stock_data_client, "get_stock_latest_quote", fake_quotes(prices))
+    monkeypatch.setattr(market_data.stock_data_client, "get_stock_snapshot", fake_snapshots(prices))
     # If the test hasn't faked historical bars, let optional Daily P/L lookups degrade to None cleanly
     if getattr(market_data.stock_data_client.get_stock_bars, "__name__", "") == "fail":
         monkeypatch.setattr(market_data.stock_data_client, "get_stock_bars", _no_historical_bars)
