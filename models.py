@@ -3,13 +3,17 @@ from datetime import datetime
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     Column,
     Date,
     DateTime,
     ForeignKey,
+    Integer,
     Numeric,
+    SmallInteger,
     String,
     UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import relationship
 
@@ -107,3 +111,42 @@ class DailyBar(Base):
     bar_date = Column(Date, primary_key=True, nullable=False, index=True)
     close = Column(Numeric(14, 4), nullable=False)
     volume = Column(BigInteger, nullable=False)
+
+
+class StockRating(Base):
+    """Analyst Buy/Hold/Sell rating with a short justifying comment (one active rating per analyst per ticker)."""
+    __tablename__ = "stock_ratings"
+    __table_args__ = (UniqueConstraint("user_id", "symbol", name="uq_stock_rating_user_symbol"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    symbol = Column(String(16), nullable=False, index=True)
+    company_name = Column(String(120), nullable=False)
+    sector = Column(String(64), nullable=False)
+    recommendation = Column(String(10), nullable=False)
+    horizon = Column(String(24), nullable=False)
+    comment = Column(String(280), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    user = relationship("User")
+    votes = relationship("StockRatingVote", back_populates="rating", cascade="all, delete-orphan")
+
+
+class StockRatingVote(Base):
+    """Upvote (+1) or downvote (-1) on an analyst's stock rating (one vote per user per rating)."""
+    __tablename__ = "stock_rating_votes"
+    __table_args__ = (
+        UniqueConstraint("rating_id", "user_id", name="uq_rating_vote_rating_user"),
+        CheckConstraint("value IN (-1, 1)", name="ck_rating_vote_value"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    rating_id = Column(Integer, ForeignKey("stock_ratings.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    value = Column(SmallInteger, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+    rating = relationship("StockRating", back_populates="votes")
+    user = relationship("User")

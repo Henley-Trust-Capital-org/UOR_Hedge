@@ -235,6 +235,13 @@ def get_us_listed_symbols() -> frozenset[str]:
         return _us_symbols_cache.get("us", _us_symbols_stale)
 
 
+def get_cached_us_listed_symbols() -> frozenset[str]:
+    """RAM-only US-listed Alpaca ticker symbols (never triggers an Alpaca network request)."""
+    with _us_symbols_lock:
+        cached = _us_symbols_cache.get("us")
+        return cached if cached is not None else _us_symbols_stale
+
+
 def clear_stock_list_cache() -> None:
     """Forget the cached stock list (used by tests so each one starts fresh)."""
     global _us_symbols_stale

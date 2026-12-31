@@ -12,6 +12,7 @@ from routers import (
     leaderboard,
     market,
     portfolio,
+    ratings,
     trading,
 )
 
@@ -31,7 +32,7 @@ app = FastAPI(title="Finance Society Broker API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -41,6 +42,7 @@ app.include_router(portfolio.router)
 app.include_router(leaderboard.router)
 app.include_router(analytics.router)
 app.include_router(market.router)
+app.include_router(ratings.router)
 
 
 @app.get("/")
