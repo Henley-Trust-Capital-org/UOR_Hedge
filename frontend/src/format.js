@@ -1,11 +1,22 @@
 // Number formatting used across the app, so every screen shows money the same way
 
 const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+const quoteMoney = new Intl.NumberFormat('en-US', {
+  style: 'currency',
+  currency: 'USD',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 4,
+})
 const shares = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 })
 const percent = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 
 export function formatMoney(value) {
   return money.format(value)
+}
+
+// Preserves $0.0001 sub-dollar tick precision while keeping standard $0.01 formatting at/above $1.00
+export function formatQuotePrice(value) {
+  return quoteMoney.format(value)
 }
 
 // "+$50.00", "−$12.30" or "$0.00" (a real minus sign, not a hyphen)

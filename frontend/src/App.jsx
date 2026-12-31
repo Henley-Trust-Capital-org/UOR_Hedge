@@ -11,6 +11,7 @@ import TradePage from './pages/TradePage.jsx'
 import ScreenerPage from './pages/ScreenerPage.jsx'
 import NewsPage from './pages/NewsPage.jsx'
 import LeaderboardPage from './pages/LeaderboardPage.jsx'
+import RatingsPage from './pages/RatingsPage.jsx'
 
 // Loaded only when someone opens Analytics, so the charting library isn't downloaded on every page
 const AnalyticsPage = lazy(() => import('./pages/AnalyticsPage.jsx'))
@@ -21,6 +22,7 @@ const PAGES = [
   { path: '/screener', title: 'Screener', element: <ScreenerPage /> },
   { path: '/news', title: 'News', element: <NewsPage /> },
   { path: '/leaderboard', title: 'Leaderboard', element: <LeaderboardPage /> },
+  { path: '/ratings', title: 'Stock Ratings', element: <RatingsPage /> },
   {
     path: '/analytics',
     title: 'Analytics',

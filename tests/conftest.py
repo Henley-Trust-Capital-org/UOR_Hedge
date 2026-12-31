@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timezone
 
 import pytest
 from alpaca.common.exceptions import APIError
@@ -47,9 +48,17 @@ def block_real_alpaca(monkeypatch):
     monkeypatch.setattr(market_data.screener_client, "get_most_actives", refuse("get_most_actives"))
     monkeypatch.setattr(market_data.screener_client, "get_market_movers", refuse("get_market_movers"))
 
+    # Deterministic active regular US market session clock (Wednesday 10:30 ET) for live quote tests
+    monkeypatch.setattr(
+        market_data,
+        "_quote_now_utc",
+        lambda: datetime(2026, 12, 30, 15, 30, tzinfo=timezone.utc),
+    )
+
     # Caches live in memory between requests; start every test without them
     market_data.clear_stock_list_cache()
     market_data.clear_bars_caches()
+    market_data.clear_quote_caches()
     market_data.clear_news_caches()
     market_data.clear_screener_caches()
     from routers.leaderboard import clear_leaderboard_cache
