@@ -99,6 +99,64 @@ def get_latest_prices(symbols: list[str]) -> dict[str, float]:
             detail="Could not fetch live prices from the market data provider. Try again shortly."
         ) from err
 
+
+def get_batched_latest_prices(
+    symbols: list[str],
+    *,
+    optional_symbols: set[str] | None = None,
+) -> dict[str, float]:
+    """Return {SYMBOL: price}, reusing warm cache entries and fetching missing symbols in ONE call.
+
+    Symbols in `optional_symbols` (e.g. "SPY") degrade gracefully if missing from the provider response
+    or if only optional symbols needed fetching and Alpaca failed.
+    """
+    unique = sorted({sym.upper() for sym in symbols if sym})
+    if not unique:
+        return {}
+    optional = {sym.upper() for sym in (optional_symbols or set())}
+
+    prices: dict[str, float] = {}
+    missing: list[str] = []
+    with _bars_cache_lock:
+        for sym in unique:
+            cached_price = _latest_price_cache.get(sym)
+            if cached_price is not None:
+                prices[sym] = cached_price
+            else:
+                missing.append(sym)
+
+    if not missing:
+        return prices
+
+    only_optional_missing = all(sym in optional for sym in missing)
+    try:
+        request_params = StockLatestTradeRequest(symbol_or_symbols=missing)
+        latest_trades = stock_data_client.get_stock_latest_trade(request_params)
+    except (APIError, RequestException) as err:
+        if only_optional_missing:
+            logger.warning("Optional live price fetch failed for %s; degrading gracefully", missing)
+            return prices
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not fetch live prices from the market data provider. Try again shortly.",
+        ) from err
+
+    for sym in missing:
+        try:
+            trade = latest_trades[sym]
+        except KeyError as err:
+            if sym in optional:
+                continue
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not fetch live prices from the market data provider. Try again shortly.",
+            ) from err
+        price = float(trade.price)
+        _remember_latest_trade(sym, price, getattr(trade, "timestamp", None))
+        prices[sym] = price
+
+    return prices
+
     
 
 def _get_latest_quote(symbol: str):
@@ -394,6 +452,8 @@ def clear_bars_caches() -> None:
         raw_history_cache.clear()
         _raw_history_stale_cache.clear()
         previous_close_cache.clear()
+        spy_closes_cache.clear()
+        _spy_closes_stale.clear()
 
 
 def _parse_feed(name: str) -> DataFeed:
@@ -837,6 +897,56 @@ BENCHMARK_SYMBOL = "SPY"
 raw_history_cache: TTLCache = TTLCache(maxsize=200, ttl=1800)
 _raw_history_stale_cache: LRUCache = LRUCache(maxsize=200)
 previous_close_cache: TTLCache = TTLCache(maxsize=200, ttl=600)
+spy_closes_cache: TTLCache = TTLCache(maxsize=4, ttl=21600)  # 6 hours; completed daily closes don't change intraday
+_spy_closes_stale: dict[str, dict[date, float]] = {}
+
+
+def get_spy_daily_closes(symbol: str = BENCHMARK_SYMBOL) -> dict[date, float] | None:
+    """Return {ET trading date: daily close} for SPY, backed by daily_bars DB + 6-hour RAM cache.
+
+    Reuses `_get_daily_bars` so there are zero duplicate Alpaca calls with the Trade chart / DB cache.
+    Returns stale data or None if Alpaca is unavailable on cold start so /leaderboard degrades cleanly.
+    """
+    sym = symbol.upper()
+    now_utc = datetime.now(timezone.utc)
+    now_et = now_utc.astimezone(NEW_YORK)
+    settled = now_et.weekday() < 5 and now_et.time() >= DAILY_SETTLE_TIME_ET
+    cache_key = (sym, now_et.date(), settled)
+
+    with _bars_cache_lock:
+        cached = spy_closes_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    with _get_bucket_lock(sym, "SPY_CLOSES"):
+        with _bars_cache_lock:
+            cached = spy_closes_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            bundle = _get_daily_bars(sym, "5Y")
+        except (HTTPException, APIError, RequestException):
+            logger.warning("Could not fetch %s daily closes for leaderboard benchmark", sym)
+            with _bars_cache_lock:
+                return _spy_closes_stale.get(sym)
+
+        raw_map: dict[date, float] = {}
+        for bar in bundle.get("bars", []):
+            raw_time = bar.get("time")
+            if isinstance(raw_time, str):
+                raw_map[date.fromisoformat(raw_time)] = float(bar["close"])
+
+        settled_days = set(completed_trading_days(sorted(raw_map), now_utc))
+        closes = {day: price for day, price in raw_map.items() if day in settled_days}
+        if not closes:
+            with _bars_cache_lock:
+                return _spy_closes_stale.get(sym)
+
+        with _bars_cache_lock:
+            spy_closes_cache[cache_key] = closes
+            _spy_closes_stale[sym] = closes
+        return closes
 
 
 def _parse_daily_closes(barset, symbols: list[str]) -> dict[str, dict[date, float]]:

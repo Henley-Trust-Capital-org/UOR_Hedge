@@ -79,15 +79,39 @@ class PortfolioHistoryResponse(BaseModel):
     points: list[PortfolioHistoryPoint]
 
 class LeaderboardEntry(BaseModel):
-    rank: int
+    rank: int | None = None
     username: str
     total_equity: float
     return_percent: float
+    is_benchmark: bool = False
+    benchmark_symbol: str | None = None
+    spy_return_since_join_pct: float | None = None
+    alpha_vs_sp500_pct: float | None = None
+    is_beating_sp500: bool | None = None
+    join_date: str | None = None
+
+
+class BenchmarkSummary(BaseModel):
+    symbol: str
+    name: str
+    anchor_date: str
+    starting_cash: float
+    current_value: float
+    total_return: float
+    total_return_pct: float
+    analysts_beating_count: int
+    total_analysts: int
+    beating_pct: float
+    methodology_note: str
 
 
 class LeaderboardResponse(BaseModel):
     my_rank: int
     total_members: int
+    cache_source: Literal["live", "ram", "stale"] = "live"
+    is_stale: bool = False
+    cached_at: str
+    benchmark_summary: BenchmarkSummary | None = None
     entries: list[LeaderboardEntry]
 
 

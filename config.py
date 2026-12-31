@@ -1,5 +1,6 @@
 """Loads .env once and exposes every setting the app needs (like Django's settings.py)."""
 import os
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -18,6 +19,19 @@ ALPACA_API_KEY = os.getenv("ALPACA_API_KEY")
 ALPACA_SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
 ALPACA_DATA_FEED = os.getenv("ALPACA_DATA_FEED", "iex").strip().lower()
 STARTING_CASH = Decimal("10000.00")  # Paper capital every new member starts with
+
+
+def _parse_optional_date(raw: str | None) -> date | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+
+
+# Optional cohort anchor date (YYYY-MM-DD) for the synthetic SPY benchmark on /leaderboard.
+FUND_START_DATE: date | None = _parse_optional_date(os.getenv("FUND_START_DATE"))
 
 # Websites allowed to call this API from a browser, comma-separated, e.g. "https://uor-hedge.pages.dev".
 # Not needed locally: the Vite dev server forwards /api requests, so the browser only sees one website.
