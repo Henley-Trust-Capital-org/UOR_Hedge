@@ -1,7 +1,8 @@
+import re
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class UserCreate(BaseModel):
@@ -226,3 +227,149 @@ class MarketScreenerResponse(BaseModel):
     is_stale: bool
     session_note: str
     items: list[ScreenerItemResponse]
+
+
+RatingRecommendation = Literal["BUY", "HOLD", "SELL"]
+RatingHorizon = Literal["1-month", "Short-term", "Medium-term", "Long-term"]
+
+_SYMBOL_RE = re.compile(r"^[A-Z0-9.\-]{1,12}$")
+
+
+def _clean_symbol(value: str) -> str:
+    cleaned = value.strip().upper()
+    if not _SYMBOL_RE.match(cleaned):
+        raise ValueError("Symbol must be 1–12 characters (A–Z, 0–9, '.', or '-').")
+    return cleaned
+
+
+def _clean_non_empty(value: str, field_label: str, min_len: int, max_len: int) -> str:
+    cleaned = value.strip()
+    if len(cleaned) < min_len:
+        raise ValueError(f"{field_label} must be at least {min_len} characters.")
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field_label} must be at most {max_len} characters.")
+    return cleaned
+
+
+class StockRatingCreate(BaseModel):
+    symbol: str
+    company_name: str
+    sector: str
+    recommendation: RatingRecommendation
+    horizon: RatingHorizon
+    comment: str
+
+    @field_validator("symbol")
+    @classmethod
+    def validate_symbol(cls, v: str) -> str:
+        return _clean_symbol(v)
+
+    @field_validator("company_name")
+    @classmethod
+    def validate_company_name(cls, v: str) -> str:
+        return _clean_non_empty(v, "Company name", 1, 120)
+
+    @field_validator("sector")
+    @classmethod
+    def validate_sector(cls, v: str) -> str:
+        return _clean_non_empty(v, "Sector", 1, 64)
+
+    @field_validator("comment")
+    @classmethod
+    def validate_comment(cls, v: str) -> str:
+        return _clean_non_empty(v, "Comment", 5, 280)
+
+
+class StockRatingUpdate(BaseModel):
+    company_name: str | None = None
+    sector: str | None = None
+    recommendation: RatingRecommendation | None = None
+    horizon: RatingHorizon | None = None
+    comment: str | None = None
+
+    @field_validator("company_name")
+    @classmethod
+    def validate_company_name(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_non_empty(v, "Company name", 1, 120)
+
+    @field_validator("sector")
+    @classmethod
+    def validate_sector(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_non_empty(v, "Sector", 1, 64)
+
+    @field_validator("comment")
+    @classmethod
+    def validate_comment(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_non_empty(v, "Comment", 5, 280)
+
+
+class RatingVoteRequest(BaseModel):
+    value: Literal[-1, 0, 1]
+
+
+class RatingVoteResponse(BaseModel):
+    rating_id: int
+    upvotes: int
+    downvotes: int
+    net_score: int
+    user_vote: Literal[-1, 0, 1]
+
+
+class StockRatingItem(BaseModel):
+    id: int
+    symbol: str
+    company_name: str
+    sector: str
+    is_us_listed: bool
+    analyst_id: str
+    analyst_name: str
+    is_own_rating: bool
+    recommendation: RatingRecommendation
+    horizon: RatingHorizon
+    comment: str
+    upvotes: int
+    downvotes: int
+    net_score: int
+    user_vote: Literal[-1, 0, 1]
+    created_at: str
+    updated_at: str
+
+
+class StockRatingWriteResponse(BaseModel):
+    action: Literal["created", "updated"]
+    rating: StockRatingItem
+
+
+class StockConsensusGroup(BaseModel):
+    symbol: str
+    company_name: str
+    sector: str
+    is_us_listed: bool
+    rating_count: int
+    buy_count: int
+    hold_count: int
+    sell_count: int
+    consensus: RatingRecommendation
+    total_upvotes: int
+    total_net_score: int
+    latest_rating_at: str
+    ratings: list[StockRatingItem]
+
+
+class RatingsSummary(BaseModel):
+    total_ratings: int
+    total_stocks: int
+    buy_count: int
+    hold_count: int
+    sell_count: int
+    buy_pct: float
+    hold_pct: float
+    sell_pct: float
+
+
+class RatingsListResponse(BaseModel):
+    summary: RatingsSummary
+    available_sectors: list[str]
+    available_periods: list[str]
+    stocks: list[StockConsensusGroup]
+    all_ratings: list[StockRatingItem]
