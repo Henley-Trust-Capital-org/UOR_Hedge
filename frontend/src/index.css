@@ -933,6 +933,142 @@ button:disabled {
   color: var(--muted);
 }
 
+.leaderboard-card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.leaderboard-card-header h2 {
+  margin: 0 0 4px;
+}
+
+.leaderboard .leaderboard-card-header p {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.sort-slider {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  min-width: 152px;
+  flex-shrink: 0;
+}
+
+.sort-slider-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  background: var(--accent);
+  border-radius: 999px;
+  transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  pointer-events: none;
+}
+
+.sort-slider.is-alpha .sort-slider-thumb {
+  transform: translateX(100%);
+}
+
+.sort-slider-option {
+  position: relative;
+  z-index: 1;
+  padding: 5px 14px;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 160ms ease;
+}
+
+.sort-slider-option:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.sort-slider-option[aria-pressed='true'] {
+  color: #ffffff;
+}
+
+.sort-slider.is-disabled {
+  opacity: 0.55;
+}
+
+.leaderboard-table tr.benchmark-row {
+  background: var(--accent-tint);
+  border-top: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.leaderboard-table tr.benchmark-row th,
+.leaderboard-table tr.benchmark-row td {
+  border-bottom-color: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.benchmark-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.benchmark-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.benchmark-identity-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.benchmark-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.benchmark-sub {
+  font-size: 0.76rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.benchmark-baseline {
+  font-size: 0.84rem;
+}
+
+.tile-sub-inline {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.leaderboard .card p.leaderboard-footnote {
+  margin: 16px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 
 /* ---------- Analytics ---------- */
 

@@ -67,6 +67,7 @@ def _no_historical_bars(request):
 
 def use_market_prices(monkeypatch, prices):
     """Fakes every live-price call to Alpaca (snapshot, last trade, bid and ask) with the same prices."""
+    market_data.clear_bars_caches()
     market_data.clear_quote_caches()
     monkeypatch.setattr(market_data.stock_data_client, "get_stock_latest_trade", fake_prices(prices))
     monkeypatch.setattr(market_data.stock_data_client, "get_stock_latest_quote", fake_quotes(prices))

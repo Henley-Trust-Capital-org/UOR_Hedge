@@ -61,3 +61,6 @@ def block_real_alpaca(monkeypatch):
     market_data.clear_quote_caches()
     market_data.clear_news_caches()
     market_data.clear_screener_caches()
+    from routers.leaderboard import clear_leaderboard_cache
+
+    clear_leaderboard_cache()
